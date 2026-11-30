@@ -361,3 +361,14 @@ details > summary.small { padding: 8px 0; cursor: pointer; color: var(--muted); 
   #top .clock { flex: none; }
   #top .icbtn { width: 34px; }
 }
+/* ---------- диктовка ---------- */
+.vhead { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+.vhead b { font-size: 18px; }
+.vbox { position: relative; }
+.vbox .tin { padding-right: 64px; min-height: 96px; font-size: 17px; }
+.mic { position: absolute; right: 8px; bottom: 8px; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--q1); color: #fff; border: 0; }
+.mic svg { width: 24px; height: 24px; }
+.mic.on { animation: micpulse 1.2s ease-in-out infinite; }
+@keyframes micpulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--q1) 60%, transparent); } 50% { box-shadow: 0 0 0 12px transparent; } }
+.aisw { margin-top: 8px; }

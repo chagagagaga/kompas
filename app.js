@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = '76d470f3fa';
+const VER = '655aa418d7';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -375,9 +375,29 @@ function setItem(id, patch) {
 function newItem(f) {
   const id = 'a' + rid(9);
   const rec = Object.assign({ id, st: 'todo', c: Date.now(), src: 'app' }, f);
-  if (!rec.b) rec.tri = 'pending';
+  if (!rec.b && !rec.tri) rec.tri = 'pending';
   put(['items', id], rec);
   return id;
+}
+function aiList() { try { return JSON.parse(LS.get('kompas_aiw', '[]')) || []; } catch (e) { return []; } }
+let aiPollT = null;
+function aiWatchAdd(id) {
+  const l = aiList().filter((x) => Date.now() - x.c < 6 * 3600e3); l.push({ id, c: Date.now() }); LS.set('kompas_aiw', JSON.stringify(l));
+  aiPoll(0);
+}
+function aiPoll(n) { clearTimeout(aiPollT); if (n > 30 || !aiList().length) return; aiPollT = setTimeout(() => { sync(); aiPoll(n + 1); }, 8000); }
+function aiWatch() {
+  if (!S || !S.items) return;
+  const l = aiList(); if (!l.length) return;
+  const keep = [];
+  for (const x of l) {
+    const it = S.items[x.id];
+    if (!it || it.del) continue;
+    if (it.tri === 'ai') { if (Date.now() - x.c < 6 * 3600e3) keep.push(x); continue; }
+    const b = blk(it.b), q = quad(it, nowP().date);
+    toast(`✨ «${it.t.slice(0, 50)}» → ${b ? b.emoji + ' ' + bname(b.id) : 'Входящие'} · ${QN[q]}${((it.ai || '').match(/Разделил на \d+ задачи/) || [''])[0].replace(/^Р/, ' · р')}`);
+  }
+  LS.set('kompas_aiw', JSON.stringify(keep));
 }
 function doneItem(id) {
   const it = S.items[id]; if (!it) return;
@@ -415,7 +435,7 @@ function renderTop() {
     <div class="brand"><img src="icons/icon-192.png" alt="">Компас</div>
     <div class="clock">${esc(dLabel(date))} · ${hm}</div>
     <div class="sp"></div>
-    <button class="btn sm pri desk-only" data-act="quick">+ Задача</button>
+    <button class="btn sm pri desk-only" data-act="quick">🎙 Задача</button>
     <button class="icbtn" data-act="sync" aria-label="Синхронизация"><span id="sdot" class="syncdot"></span></button>
     <button class="icbtn" data-act="search" aria-label="Поиск">${ICON.search}</button>
     <button class="icbtn" data-act="go" data-v="settings" aria-label="Настройки">${ICON.gear}</button>`;
@@ -446,6 +466,7 @@ function render() {
   $('#rail').innerHTML = railNow();
   $('#fab').classList.toggle('hidden', ['note', 'settings', 'triage', 'opora'].includes(VIEW));
   if (FOCUS && !$('#focus')) paintFocus();
+  aiWatch();
   afterRender();
 }
 function applyTheme() { const th = LS.get('kompas_theme', 'auto'); if (th === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', th); }
@@ -471,6 +492,7 @@ function itemRow(it, opt = {}) {
   if (it.today === t && !done) meta.push('<span>📌 сегодня</span>');
   if ((+it.snz || 0) > Date.now()) meta.push(`<span>⏰ до ${fmtTs(+it.snz).slice(-5)}</span>`);
   if (it.tri === 'pending') meta.push('<span class="warnc">разбираю…</span>');
+  if (it.tri === 'ai') meta.push('<span class="warnc">✨ раскладываю…</span>');
   if (it.wait && !done) meta.push('<span>⏳ жду</span>');
   if (it.later && !done) meta.push('<span>💤 потом</span>');
   if (it.sys && !done) meta.push('<span>🛠 по субботам</span>');
@@ -839,7 +861,7 @@ function vSettings() {
 /* ================= лист: задача ================= */
 let SHEET = null;
 function openSheet(html) { const el = $('#sheet'); el.innerHTML = `<div class="bd" data-act="close"></div><div class="pn"><div class="grab"></div>${html}</div>`; el.classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
-function closeSheet() { const el = $('#sheet'); el.classList.add('hidden'); el.innerHTML = ''; SHEET = null; document.body.style.overflow = ''; render(); }
+function closeSheet() { micStop(); const el = $('#sheet'); el.classList.add('hidden'); el.innerHTML = ''; SHEET = null; document.body.style.overflow = ''; render(); }
 function qpick(sel) { return `<div class="qpick">${[1, 2, 3, 4].map((q) => `<button class="q${q}${sel === q ? ' on' : ''}" data-act="qset" data-q="${q}"><b>${QN[q]}</b><span>${['важно + срочно', 'важно, не срочно', 'срочно, не важно', 'ни то, ни другое'][q - 1]}</span></button>`).join('')}</div>`; }
 function bpick(sel) { return `<div class="chips">${blocks().map((b) => `<button class="chip ${sel === b.id ? 'on' : ''}" data-act="bset" data-b="${b.id}">${esc(b.emoji)} ${esc(b.name.split(' (')[0].split(':')[0])}</button>`).join('')}<button class="chip ${!sel ? 'on' : ''}" data-act="bset" data-b="">📥 Входящие</button></div>`; }
 function duePick(due) {
@@ -857,7 +879,8 @@ function paintItemSheet() {
   const s = SHEET, it = S.items[s.id], t = nowP().date, d = s.d;
   const eff = quad(Object.assign({}, it, d, { imp: d.imp, urg: d.urg }), t);
   const auto = !d.urg && eff % 2 === 1 ? (d.due && dBetween(t, d.due) <= UD() ? ` · срочно само: ${esc(dueLabel(d.due).txt)}` : d.today === t ? ' · срочно: в твоих 3' : '') : '';
-  const src = it.src === 'notion' ? `Из Notion (${esc(it.grp || 'Жизнь')}). Текст оттуда подтягивается сам, пока ты не поменял его здесь.` : it.src === 'apple' ? 'Из Заметок «СРЕДСТВА». Строка пропадёт из заметки = задача уйдёт сама.' : it.tri === 'claude' ? 'Блок выбрал Claude.' : '';
+  const src = it.src === 'notion' ? `Из Notion (${esc(it.grp || 'Жизнь')}). Текст оттуда подтягивается сам, пока ты не поменял его здесь.` : it.src === 'apple' ? 'Из Заметок «СРЕДСТВА». Строка пропадёт из заметки = задача уйдёт сама.' :
+    [it.raw ? `🎙 Ты сказал: «${esc(it.raw.slice(0, 400))}»` : '', it.tri === 'ai' ? '✨ Claude раскладывает…' : it.ai ? `✨ ${esc(it.ai)}` : it.tri === 'claude' ? 'Блок выбрал Claude.' : ''].filter(Boolean).join('<br>');
   openSheet(`<textarea class="in tin" id="ft" rows="2">${esc(d.t)}</textarea>
     <div class="chips" style="margin-top:10px">${stChip('today', '📌 В мои 3 сегодня', d.today === t)}${stChip('wait', '⏳ Жду ответа', d.wait)}${stChip('later', '💤 Потом', d.later)}${stChip('sys', '🛠 По субботам', d.sys)}${stChip('drop', '🚫 Не делаю', d.drop)}</div>
     ${d.wait ? '<div class="small faint" style="margin-top:4px">Скрыто, пока ждёшь. Поставь срок ниже: в этот день вернётся с напоминанием.</div>' : ''}
@@ -889,12 +912,34 @@ function saveItem() {
 }
 
 /* ================= лист: быстрое добавление ================= */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let REC = null;
+const aiOn = () => LS.get('kompas_ai', '1') !== '0';
 function openQuick(preset = {}) {
   SHEET = { kind: 'quick', d: Object.assign({ b: '', imp: null, urg: null, due: '' }, preset), touched: {}, more: false };
-  openSheet(`<textarea class="in tin" id="qt" rows="2" placeholder="Что сделать? Например: завтра 15:00 позвонить в банк !"></textarea>
+  openSheet(`<div class="vhead"><b>Скажи или напиши задачу</b><span class="small faint">как говоришь, можно несколько сразу</span></div>
+    <div class="vbox"><textarea class="in tin" id="qt" rows="3" placeholder="Например: срочно запустить рекламу в OpenAI, а в пятницу позвонить бухгалтеру"></textarea><button class="mic" data-act="mic" aria-label="Диктовать"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button></div>
+    <div class="sw aisw"><div>✨ Разложит Claude<div class="small faint">блок, срочность, срок; несколько дел — разделит</div></div><button class="tog ${aiOn() ? 'on' : ''}" data-act="aitog"></button></div>
     <div class="sbtns" style="margin-top:8px"><button class="btn pri" data-act="qadd">Добавить</button><button class="btn" data-act="qadd" data-more="1">+ ещё</button><div class="sp"></div><button class="btn" data-act="close">Отмена</button></div>
     <div id="qprev"></div>`);
   paintQuickPrev(); setTimeout(() => { const el = $('#qt'); if (el) el.focus(); }, 60);
+}
+function micPaint() { const b = $('#sheet .mic'); if (b) b.classList.toggle('on', !!REC); }
+function micStop() { if (REC) { try { REC.stop(); } catch (e) { /* */ } } REC = null; }
+function micToggle() {
+  const ta = $('#qt'); if (!ta) return;
+  if (REC) { micStop(); micPaint(); return; }
+  if (!SR) { ta.focus(); toast('Нажми 🎤 на клавиатуре и говори'); return; }
+  let r;
+  try { r = new SR(); } catch (e) { ta.focus(); toast('Нажми 🎤 на клавиатуре и говори'); return; }
+  r.lang = 'ru-RU'; r.continuous = true; r.interimResults = true;
+  const base = ta.value.trim() ? ta.value.trim() + ' ' : '';
+  r.onresult = (e) => { let tx = ''; for (let i = 0; i < e.results.length; i++) tx += e.results[i][0].transcript; ta.value = base + tx.trim(); if (SHEET && SHEET.kind === 'quick') paintQuickPrev(); };
+  r.onerror = (e) => { if (/not-allowed|service-not-allowed|audio-capture/.test(e.error || '')) { toast('Микрофон недоступен: нажми 🎤 на клавиатуре'); ta.focus(); } };
+  r.onend = () => { if (REC === r) REC = null; micPaint(); };
+  REC = r;
+  try { r.start(); } catch (e) { REC = null; ta.focus(); toast('Нажми 🎤 на клавиатуре и говори'); }
+  micPaint();
 }
 function quickData() {
   const s = SHEET, txt = ($('#qt') || {}).value || '', p = parseQuick(txt);
@@ -906,16 +951,23 @@ function paintQuickPrev() {
   const d = quickData(), t = nowP().date;
   const imp = d.imp !== null && d.imp !== undefined ? d.imp : (blk(d.b) || {}).imp ? 1 : 0;
   const q = quad({ imp, urg: d.urg, due: d.due, b: d.b }, t), b = blk(d.b), dl = dueLabel(d.due);
-  const line = `<div class="qline" data-act="qmore">→ ${b ? esc(b.emoji + ' ' + bname(b.id)) : '📥 Входящие <span class="faint">(разберу сам)</span>'} · <span class="qdot q${q}"></span>${QN[q]}${dl ? ' · ' + esc(dl.txt) : ''} <span class="lnk">${SHEET.more ? 'скрыть' : 'изменить'}</span></div>`;
-  $('#qprev').innerHTML = line + (SHEET.more ? `<div class="fl">Блок</div>${bpick(d.b)}<div class="fl">Квадрант</div>${qpick(q)}<div class="fl">Срок</div>${duePick(d.due)}` : '<div class="small faint" style="margin-top:6px">«!» важно · «!!» срочно и важно · завтра, пт, 05.12, 15:00 · #блок</div>');
+  const ai = aiOn() && !Object.keys(SHEET.touched).length;
+  const line = `<div class="qline" data-act="qmore">${ai ? '<span class="faint">Сразу:</span> ' : '→ '}${b ? esc(b.emoji + ' ' + bname(b.id)) : '📥 Входящие'} · <span class="qdot q${q}"></span>${QN[q]}${dl ? ' · ' + esc(dl.txt) : ''} <span class="lnk">${SHEET.more ? 'скрыть' : 'изменить'}</span></div>`;
+  const hint = ai ? '<div class="small faint" style="margin-top:6px">✨ За минуту Claude уточнит блок, срочность и срок. Поменяешь сам — оставлю твоё.</div>' : '<div class="small faint" style="margin-top:6px">«!» важно · «!!» срочно и важно · завтра, пт, 05.12, 15:00 · #блок</div>';
+  $('#qprev').innerHTML = line + (SHEET.more ? `<div class="fl">Блок</div>${bpick(d.b)}<div class="fl">Квадрант</div>${qpick(q)}<div class="fl">Срок</div>${duePick(d.due)}` : hint);
 }
 function addQuick(more) {
+  micStop();
+  const raw = (($('#qt') || {}).value || '').trim();
   const d = quickData(); if (!d.t) { toast('Напиши, что сделать'); return; }
   const f = { t: d.t, b: d.b || '', due: d.due || '' };
   if (d.imp !== null && d.imp !== undefined) f.imp = d.imp ? 1 : 0;
   if (d.urg) f.urg = 1;
-  newItem(f);
-  toast(d.b ? `Добавлено в «${bname(d.b)}»` : 'Во «Входящих»: разберу за минуту');
+  const ai = aiOn() && !Object.keys(SHEET.touched).length;
+  if (ai) { f.tri = 'ai'; f.raw = raw.slice(0, 2000); }
+  const id = newItem(f);
+  if (ai) { aiWatchAdd(id); toast('✨ Записал. Claude разложит за минуту'); }
+  else toast(d.b ? `Добавлено в «${bname(d.b)}»` : 'Во «Входящих»: разберу за минуту');
   if (more) { $('#qt').value = ''; SHEET.touched = {}; SHEET.d = { b: '', imp: null, urg: null, due: '' }; paintQuickPrev(); $('#qt').focus(); } else closeSheet();
 }
 
@@ -1100,6 +1152,8 @@ document.addEventListener('click', (e) => {
       paintItemSheet(); break;
     }
     case 'qmore': SHEET.more = !SHEET.more; paintQuickPrev(); break;
+    case 'mic': micToggle(); break;
+    case 'aitog': LS.set('kompas_ai', aiOn() ? '0' : '1'); a.classList.toggle('on', aiOn()); paintQuickPrev(); break;
     default: break;
   }
 });
@@ -1174,18 +1228,21 @@ async function boot() {
   if (!KEY) { renderSetup(); return; }
   const qv = new URLSearchParams(location.search).get('v');
   if (qv && /^(now|matrix|blocks|day|notes|inbox|triage|opora)$/.test(qv)) { VIEW = qv; ARG = ''; }
+  const wantVoice = qv === 'voice';
   const cached = LS.get('kompas_bin');
   if (cached) { try { BASE = await unseal(b64ToBytes(cached)); rebuild(); render(); } catch (e) { BASE = null; } }
   await sync(true);
   if (!S) { if (!BASE) { $('#main').innerHTML = `<div class="banner err">Не удалось загрузить данные${lastErr === 'key' ? ': ключ не подходит' : ' (нет связи)'}. Попробую ещё раз через 20 секунд.</div>`; setTimeout(boot, 20000); return; } }
   render();
+  if (wantVoice) { history.replaceState(null, '', location.pathname + location.hash); openQuick(); }
+  if (aiList().length) aiPoll(0);
   setInterval(() => { if (document.visibilityState === 'visible') sync(); }, token() ? 30000 : 90000);
   setInterval(() => { if (document.visibilityState === 'visible' && !SHEET) renderSoft(); }, 30000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
   window.addEventListener('online', () => sync());
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
-    navigator.serviceWorker.addEventListener('message', (e) => { const v = e.data && e.data.go; if (v && /^[a-z]+$/.test(v)) { if (SHEET) closeSheet(); go(v); } });
+    navigator.serviceWorker.addEventListener('message', (e) => { const v = e.data && e.data.go; if (v && /^[a-z]+$/.test(v)) { if (SHEET) closeSheet(); if (v === 'voice') openQuick(); else go(v); } });
   }
 }
 boot();
