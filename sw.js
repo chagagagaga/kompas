@@ -1,6 +1,6 @@
 /* Компас: офлайн-оболочка (сначала сеть, потом кэш = само обновляется) + уведомления. */
-const V = 'kompas-d3fda349fd';
-const SHELL = ['./', 'index.html', 'app.js?v=d3fda349fd', 'style.css?v=d3fda349fd', 'manifest.webmanifest', 'icons/icon-192.png'];
+const V = 'kompas-92a79649a4';
+const SHELL = ['./', 'index.html', 'app.js?v=92a79649a4', 'style.css?v=92a79649a4', 'manifest.webmanifest', 'icons/icon-192.png', 'vendor/qrcode.min.js'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(V).then((c) => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));
 });
@@ -11,12 +11,18 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
   if (e.request.method !== 'GET' || u.origin !== location.origin) return;
-  e.respondWith(
-    fetch(e.request).then((r) => {
-      if (r.ok) { const cp = r.clone(); caches.open(V).then((c) => c.put(e.request, cp)); }
-      return r;
-    }).catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || caches.match('index.html')))
-  );
+  // сначала сеть, но при плохой связи через 3 с отдаём кэш (сеть дозагрузит кэш в фоне)
+  const net = fetch(e.request).then((r) => {
+    if (r.ok) { const cp = r.clone(); caches.open(V).then((c) => c.put(e.request, cp)); }
+    return r;
+  });
+  const cached = () => caches.match(e.request, { ignoreSearch: true }).then((r) => r || caches.match('index.html'));
+  e.respondWith(new Promise((ok) => {
+    let done = false;
+    const fin = (r) => { if (!done && r) { done = true; ok(r); } };
+    const t = setTimeout(() => cached().then((r) => { if (r) fin(r); }), 3000);
+    net.then((r) => { clearTimeout(t); fin(r); }).catch(() => { clearTimeout(t); cached().then((r) => fin(r || Response.error())); });
+  }));
 });
 self.addEventListener('push', (e) => {
   let d = {};

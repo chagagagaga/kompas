@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = 'd3fda349fd';
+const VER = '92a79649a4';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -124,23 +124,27 @@ let syncing = false, again = false, syncTimer = null, lastErr = '', lastSync = 0
 try { PEND = JSON.parse(LS.get('kompas_pend', '{}')) || {}; } catch (e) { PEND = {}; }
 const savePend = () => LS.set('kompas_pend', JSON.stringify(PEND));
 const pkey = (path) => path.join('␟');
-function setPath(st, path, rec) {
+function setPath(st, path, rec, patch) {
   let o = st;
   for (let i = 0; i < path.length - 1; i++) {
     if (typeof o[path[i]] !== 'object' || o[path[i]] === null) o[path[i]] = {};
     o = o[path[i]];
   }
   const last = path[path.length - 1], cur = o[last];
+  // заплатка (только изменённые поля) ложится на самую свежую запись: чужие поля не затираются, своя правка не теряется
+  if (patch && cur && typeof cur === 'object') { o[last] = Object.assign({}, cur, patch, { u: Math.max(rec.u, cur.u || 0), dev: rec.dev }); return; }
   if (!cur || (cur.u || 0) <= rec.u) o[last] = rec;
 }
-function applyPend(st) { for (const k in PEND) setPath(st, PEND[k].path, PEND[k].rec); return st; }
+function applyPend(st) { for (const k in PEND) setPath(st, PEND[k].path, PEND[k].rec, PEND[k].patch); return st; }
 function rebuild() { S = applyPend(clone(BASE || {})); }
-function put(path, rec) {
+function put(path, rec, patch, quiet) {
   rec = Object.assign({}, rec, { u: Date.now(), dev: DEV });
-  PEND[pkey(path)] = { path, rec };
+  const k = pkey(path), prev = PEND[k];
+  const p = patch ? Object.assign({}, (prev && prev.patch) || {}, patch) : null;
+  PEND[k] = p ? { path, rec, patch: p } : { path, rec };
   savePend();
-  setPath(S, path, rec);
-  render();
+  setPath(S, path, rec, p);
+  if (quiet) paintSync(); else render();
   kick();
   return rec;
 }
@@ -156,7 +160,13 @@ async function getRemote(force) {
   let r;
   try { r = await fetchT(`${API}?ref=${BR}`, { headers: h, cache: 'no-store' }); } catch (e) { return getRaw('net'); }
   if (r.status === 304) return { same: true };
-  if (r.status === 401 && tok) return { err: 'token' };
+  if (r.status === 401 && tok) {  // токен отозван или истёк: читаем без него (репо публичный), запись покажет баннер
+    try { r = await fetchT(`${API}?ref=${BR}`, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' }); } catch (e) { return Object.assign(await getRaw('net'), { tokenBad: true }); }
+    if (!r.ok) return Object.assign(await getRaw('token'), { tokenBad: true });
+    const j0 = await r.json(); ETAG = null;
+    if (!j0.content) return Object.assign(await getRaw('token'), { tokenBad: true });
+    return { bin: b64ToBytes(j0.content), sha: j0.sha, tokenBad: true };
+  }
   if (!r.ok) return getRaw('http ' + r.status);
   const j = await r.json();
   ETAG = r.headers.get('ETag');
@@ -172,6 +182,7 @@ async function getRaw(why) {
   try {
     const r = await fetchT(RAW + (RAW.includes('?') ? '&' : '?') + 't=' + Date.now(), { cache: 'no-store' });
     if (!r.ok) return { err: why };
+    ETAG = null;  // следующий запрос к API — полный, без 304 к старой версии
     return { bin: new Uint8Array(await r.arrayBuffer()), sha: null, raw: true };
   } catch (e) { return { err: why === 'net' ? 'net' : why }; }
 }
@@ -184,6 +195,7 @@ async function sync(force) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const r = await getRemote(force || attempt > 0);
       if (r.err) { lastErr = r.err; break; }
+      if (r.raw && BASE) { lastErr = r.tokenBad ? 'token' : 'net'; break; }  // запасная копия может быть старше: не подменяем
       if (!r.same) {
         try { BASE = await unseal(r.bin); } catch (e) { keyBad = true; lastErr = 'key'; break; }
         keyBad = false;
@@ -192,7 +204,8 @@ async function sync(force) {
       }
       const snap = Object.keys(PEND).map((k) => [k, PEND[k].rec.u]);
       if (!snap.length || !token()) { rebuild(); lastErr = snap.length ? 'ro' : ''; break; }
-      if (r.raw || !SHA) { lastErr = 'net'; break; }
+      if (r.tokenBad) { rebuild(); lastErr = 'token'; break; }
+      if (r.raw || !SHA) { rebuild(); lastErr = 'net'; break; }
       const merged = applyPend(clone(BASE));
       const bin = await seal(merged);
       let res;
@@ -259,9 +272,9 @@ function curRow(hm) {
   }
   return { row: null, next: rs.find((r) => m2(r.from) > m) || rs[0] };
 }
-const rowBlocks = (r) => new Set(r ? (r.bs || (r.b ? [r.b] : [])) : []);
+const rowBlocks = (r) => new Set(r ? (r.bs && r.bs.length ? r.bs : (r.b ? [r.b] : [])) : []);
 function dayRec(day) { return ((S.day || {})[day || nowP().date]) || {}; }
-function cnt(id, day) { return +(((dayRec(day).cnt || {})[id] || {}).v || 0); }
+function cnt(id, day) { const c = dayRec(day).cnt || {}; let v = 0; for (const k in c) if (k === id || k.startsWith(id + '@')) v += +((c[k] || {}).v || 0); return Math.max(0, v); }
 function chk(key, day) { const r = (dayRec(day).chk || {})[key]; return r ? r.v : 0; }
 const LETTERS = 2300, EVENT = 4000;
 const isEventToday = (it, today, hm) => it.due && it.due.length > 10 && it.due.slice(0, 10) === today && m2(it.due.slice(11, 16)) + 60 >= m2(hm);
@@ -279,7 +292,7 @@ function score(it, today, rb, hm) {
   const b = blk(it.b); if (b) { const p = blk(b.parent) || b; s += Math.max(0, 10 - (+p.order || 10)) * 5; }
   return s;
 }
-function untilTxt(hhmm, hm) { const d = m2(hhmm) - m2(hm); if (d <= 0) return 'идёт сейчас'; if (d < 60) return `через ${d} мин`; return `через ${Math.floor(d / 60)} ч ${d % 60 ? (d % 60) + ' мин' : ''}`.trim(); }
+function untilTxt(hhmm, hm) { const d = m2(hhmm) - m2(hm); if (d < -60) return `было в ${hhmm}`; if (d <= 0) return 'идёт сейчас'; if (d < 60) return `через ${d} мин`; return `через ${Math.floor(d / 60)} ч ${d % 60 ? (d % 60) + ' мин' : ''}`.trim(); }
 function whyOf(it, today, rb, cr, hm) {
   const w = [];
   if (it.wait) w.push('ты ждал ответа: проверь, пришло ли');
@@ -343,7 +356,7 @@ function parseQuick(text) {
   let t = ' ' + (text || '') + ' ';
   const r = { imp: null, urg: null, due: '', b: '' };
   if (/\s!!\s/.test(t)) { r.imp = 1; r.urg = 1; t = t.replace(/\s!!\s/, ' '); } else if (/\s!\s/.test(t)) { r.imp = 1; t = t.replace(/\s!\s/, ' '); }
-  if (/срочно/i.test(t)) r.urg = 1;
+  if (/(^|[^а-яё])срочно/i.test(t) && !/не\s+срочно/i.test(t)) r.urg = 1;
   let day = '', m;
   if ((m = t.match(/\s(сегодня|завтра|послезавтра)\s/i))) { day = addD(today, { 'сегодня': 0, 'завтра': 1, 'послезавтра': 2 }[m[1].toLowerCase()]); t = t.replace(m[0], ' '); }
   if (!day && (m = t.match(/\s(?:в\s|во\s)?(пн|вт|ср|чт|пт|сб|вс)\s/i))) {
@@ -351,7 +364,7 @@ function parseQuick(text) {
     const wd = (new Date(today + 'T12:00:00Z').getUTCDay() + 6) % 7;
     day = addD(today, ((want - wd + 7) % 7) || 7); t = t.replace(m[0], ' ');
   }
-  if (!day && (m = t.match(/\s(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\s/))) { const d = inferDate(+m[1], +m[2], today, m[3]); if (d) { day = d; t = t.replace(m[0], ' '); } }
+  if (!day && (m = t.match(/\s(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\s(?!\s*(?:млн|млрд|тыс|т\.|к(?![а-яё])|k\b|час|ч(?![а-яё])|мин|%|₸|₽|\$|долл|руб|тг|тенге))/i))) { const d = inferDate(+m[1], +m[2], today, m[3]); if (d) { day = d; t = t.replace(m[0], ' '); } }
   let tm = '';
   if ((m = t.match(/\s(?:в\s)?(\d{1,2}):(\d{2})\s/)) && +m[1] < 24 && +m[2] < 60) { tm = `${String(+m[1]).padStart(2, '0')}:${m[2]}`; t = t.replace(m[0], ' '); if (!day) day = today; }
   if ((m = t.match(/\s#(\S+)\s/))) { r.b = aliasBlock(m[1]); t = t.replace(m[0], ' '); }
@@ -364,13 +377,13 @@ function parseQuick(text) {
 /* ================= правки ================= */
 function setItem(id, patch) {
   const cur = S.items[id]; if (!cur) return;
-  const rec = Object.assign({}, cur, patch);
+  patch = Object.assign({}, patch);
   if (cur.src === 'notion' || cur.src === 'apple') {
     const ov = Object.assign({}, cur.ov || {});
     ['t', 'due'].forEach((k) => { if (k in patch && patch[k] !== cur[k]) ov[k] = 1; });
-    rec.ov = ov;
+    patch.ov = ov;
   }
-  put(['items', id], rec);
+  put(['items', id], Object.assign({}, cur, patch), patch);
 }
 function newItem(f) {
   const id = 'a' + rid(9);
@@ -407,12 +420,16 @@ function doneItem(id) {
   if (!was) toast('Сделано ✓', () => setItem(id, { st: 'todo', done_at: 0 }));
 }
 function toggleChk(key, day) { day = day || nowP().date; put(['day', day, 'chk', key], { v: chk(key, day) ? 0 : 1 }); }
-function bump(id, d) { const day = nowP().date; put(['day', day, 'cnt', id], { v: Math.max(0, cnt(id, day) + d) }); }
+function bump(id, d) {
+  const day = nowP().date, k = id + '@' + DEV, own = +((((dayRec(day).cnt || {})[k]) || {}).v || 0);
+  if (cnt(id, day) + d < 0) return;
+  put(['day', day, 'cnt', k], { v: own + d });
+}
 function setSettings(p) { put(['settings'], Object.assign({}, S.settings || {}, p)); }
 
 /* ================= рендер: каркас ================= */
 let VIEW = LS.get('kompas_view', 'now'), ARG = LS.get('kompas_arg', ''), FILTER = '', DAYV = '', SEARCH = '';
-function go(v, arg = '') { VIEW = v; ARG = arg; LS.set('kompas_view', v); LS.set('kompas_arg', arg); render(); window.scrollTo(0, 0); }
+function go(v, arg = '') { flushDeb(); if (v === 'day' && VIEW !== 'day') DAYV = ''; if (v === 'triage' && VIEW !== 'triage') TRI = null; VIEW = v; ARG = arg; LS.set('kompas_view', v); LS.set('kompas_arg', arg); render(); window.scrollTo(0, 0); }
 const TABS = [['now', 'Сейчас'], ['matrix', 'Матрица'], ['blocks', 'Блоки'], ['day', 'День'], ['notes', 'Заметки']];
 function inboxItems() { return items().filter((it) => isOpen(it) && (!it.b || it.tri === 'pending')); }
 function q1Count() { const t = nowP().date; return items().filter((it) => isOpen(it) && it.due && dBetween(t, it.due) < 0).length; }
@@ -653,7 +670,7 @@ function paintFocus() {
   el.innerHTML = `<div class="f-in"><div class="f-b">${b ? esc(b.emoji + ' ' + bname(b.id)) : 'Фокус'}</div><div class="f-t">${esc(it.t)}</div>${it.n ? `<div class="f-n">${md(it.n)}</div>` : ''}<div class="f-time" id="ftime"></div><div class="f-d">${[25, 50, 90].map((m) => `<button class="chip ${FOCUS.dur === m * 60000 ? 'on' : ''}" data-act="fdur" data-m="${m}">${m} мин</button>`).join('')}</div><div class="f-a"><button class="btn ok" data-act="fdone">✓ Сделал</button><button class="btn" data-act="fstop">Выйти</button></div><div class="small faint">Телефон не гаснет, пока открыт фокус. Остальное подождёт.</div></div>`;
   const tick = () => { const left = FOCUS.start + FOCUS.dur - Date.now(), e = $('#ftime'); if (!e) return; if (left <= 0) { e.textContent = 'Время вышло'; e.classList.add('over'); if (!FOCUS.buzz) { FOCUS.buzz = 1; try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (x) { /* */ } } return; } const m = Math.floor(left / 60000), sec = Math.floor(left % 60000 / 1000); e.textContent = `${m}:${String(sec).padStart(2, '0')}`; };
   tick(); clearInterval(focusTick); focusTick = setInterval(tick, 1000);
-  if ('wakeLock' in navigator && !wakeLock) navigator.wakeLock.request('screen').then((w) => { wakeLock = w; }).catch(() => {});
+  if ('wakeLock' in navigator && !wakeLock && document.visibilityState === 'visible') navigator.wakeLock.request('screen').then((w) => { wakeLock = w; w.addEventListener('release', () => { if (wakeLock === w) wakeLock = null; }); }).catch(() => {});
 }
 
 /* ================= матрица ================= */
@@ -872,6 +889,7 @@ function duePick(due) {
 function openItem(id) {
   const it = S.items[id]; if (!it) return;
   SHEET = { kind: 'item', id, d: { t: it.t, b: it.b || '', imp: itemImp(it), urg: it.urg ? 1 : 0, due: it.due || '', today: it.today || '', n: it.n || '', wait: it.wait ? 1 : 0, later: it.later ? 1 : 0, sys: it.sys ? 1 : 0, drop: it.st === 'drop' ? 1 : 0 } };
+  SHEET.o = Object.assign({}, SHEET.d);
   paintItemSheet();
 }
 function stChip(f, label, on) { return `<button class="chip ${on ? 'on' : ''}" data-act="iflag" data-f="${f}">${label}</button>`; }
@@ -903,11 +921,12 @@ function saveItem() {
   readItemForm();
   const s = SHEET, it = S.items[s.id], d = s.d;
   const t = d.t.trim(); if (!t) { toast('Пустая задача'); return; }
-  const patch = { t, b: d.b, imp: d.imp, urg: d.urg, due: d.due, today: d.today, n: d.n, wait: d.wait, later: d.later, sys: d.sys };
-  if (d.drop && it.st !== 'drop') Object.assign(patch, { st: 'drop', done_at: Date.now() });
-  if (!d.drop && it.st === 'drop') Object.assign(patch, { st: 'todo', done_at: 0 });
-  if (it.tri === 'pending' && d.b) patch.tri = 'manual';
-  setItem(s.id, patch);
+  d.t = t;
+  const o = s.o || {}, patch = {};
+  ['t', 'b', 'imp', 'urg', 'due', 'today', 'n', 'wait', 'later', 'sys'].forEach((k) => { if (d[k] !== o[k]) patch[k] = d[k]; });
+  if (d.drop !== o.drop) Object.assign(patch, d.drop ? { st: 'drop', done_at: Date.now() } : { st: 'todo', done_at: 0 });
+  if (it.tri === 'pending' && 'b' in patch && d.b) patch.tri = 'manual';
+  if (Object.keys(patch).length) setItem(s.id, patch);
   closeSheet();
 }
 
@@ -1054,6 +1073,8 @@ async function pushOn() {
     if (perm !== 'granted') { toast('Уведомления запрещены: включи в настройках браузера'); return; }
     const reg = await navigator.serviceWorker.ready;
     let sub = await reg.pushManager.getSubscription();
+    const my = (S.push || {})[DEV];
+    if (sub && my && my.gone) { try { await sub.unsubscribe(); } catch (e) { /* */ } sub = null; }
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(vk) });
     put(['push', DEV], { sub: sub.toJSON(), on: 1, name: devName(), test: Date.now() });
     toast('Включено. Проверочное придёт в течение минуты');
@@ -1068,7 +1089,10 @@ function toast(msg, undo) {
   el.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('on'), undo ? 5000 : 2600);
 }
 const debounced = {};
-function deb(key, fn, ms = 700) { clearTimeout(debounced[key]); debounced[key] = setTimeout(fn, ms); }
+function deb(key, fn, ms = 700) { if (debounced[key]) clearTimeout(debounced[key].t); debounced[key] = { fn, t: setTimeout(() => { delete debounced[key]; fn(); }, ms) }; }
+function flushDeb() { for (const k of Object.keys(debounced)) { const x = debounced[k]; clearTimeout(x.t); delete debounced[k]; try { x.fn(); } catch (e) { /* */ } } }
+window.addEventListener('pagehide', flushDeb);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushDeb(); });
 
 document.addEventListener('click', (e) => {
   const a = e.target.closest('[data-act]'); if (!a) return;
@@ -1118,7 +1142,7 @@ document.addEventListener('click', (e) => {
     case 'qadd': addQuick(!!a.dataset.more); break;
     case 'sradd': readSched(); SHEET.rows.push({ id: 'r' + rid(6), from: '', to: '', t: '', list: [] }); paintSched(); break;
     case 'srdel': readSched(); SHEET.rows.splice(+a.dataset.i, 1); paintSched(); break;
-    case 'srsave': { readSched(); const rs = SHEET.rows.filter((x) => x.from && x.t).map((x) => Object.assign({}, x, { bs: x.bs || (classify(x.t) ? [classify(x.t)] : []), b: x.b || classify(x.t) })); put(['schedule'], { src: 'app', rows: rs }); closeSheet(); toast('Расписание сохранено'); break; }
+    case 'srsave': { readSched(); const rs = SHEET.rows.filter((x) => x.from && x.t).map((x) => { const c = classify(x.t); return Object.assign({}, x, { bs: c ? [c] : [], b: c }); }); put(['schedule'], { src: 'app', rows: rs }); closeSheet(); toast('Расписание сохранено'); break; }
     case 'srnotion': put(['schedule'], { src: 'notion', rows: rows() }); closeSheet(); toast('Notion снова главный для расписания'); break;
     case 'gsave': { const lines = $('#gta').value.split('\n').map((x) => x.trim()).filter(Boolean); Object.values(S.goals || {}).forEach((g) => { if (!g.del) put(['goals', g.id], Object.assign({}, g, { del: 1 })); }); lines.forEach((t, i) => { const gid = 'g' + rid(6); put(['goals', gid], { id: gid, t, ord: i + 1 }); }); closeSheet(); break; }
     case 'later': openLater(id); break;
@@ -1131,7 +1155,7 @@ document.addEventListener('click', (e) => {
     }
     case 'focus': if (SHEET) closeSheet(); startFocus(id); break;
     case 'fdur': FOCUS.dur = +a.dataset.m * 60000; FOCUS.start = Date.now(); FOCUS.buzz = 0; LS.set('kompas_focus', JSON.stringify(FOCUS)); paintFocus(); break;
-    case 'fdone': { const fid = FOCUS && FOCUS.id; stopFocus(); if (fid) doneItem(fid); break; }
+    case 'fdone': { const fid = FOCUS && FOCUS.id; stopFocus(); if (fid && S.items[fid] && S.items[fid].st !== 'done') doneItem(fid); break; }
     case 'fstop': stopFocus(); break;
     case 'pick3': openPick3(a.dataset.day || nowP().date); break;
     case 'pk': {
@@ -1162,9 +1186,9 @@ document.addEventListener('input', (e) => {
   if (el.id === 'qt') { paintQuickPrevSoft(); return; }
   if (el.id === 'sq') { paintSearch(); return; }
   const act = el.dataset.act;
-  if (act === 'ntitle' || act === 'nbody') { const f = act === 'ntitle' ? 'title' : 'body'; deb('note' + f, () => { const n = S.notes[ARG]; if (n) { const rec = Object.assign({}, n, { [f]: el.value, u: Date.now(), dev: DEV }); PEND[pkey(['notes', ARG])] = { path: ['notes', ARG], rec }; savePend(); setPath(S, ['notes', ARG], rec); kick(); paintSync(); } }); }
-  if (act === 'review') deb('review', () => { const day = el.dataset.day, rec = { t: el.value, u: Date.now(), dev: DEV }; PEND[pkey(['day', day, 'review'])] = { path: ['day', day, 'review'], rec }; savePend(); setPath(S, ['day', day, 'review'], rec); kick(); paintSync(); });
-  if (act === 'bgoal') deb('bgoal', () => { const b = blk(el.dataset.id), rec = Object.assign({}, b, { goal: el.value, u: Date.now(), dev: DEV }); PEND[pkey(['blocks', b.id])] = { path: ['blocks', b.id], rec }; savePend(); setPath(S, ['blocks', b.id], rec); kick(); paintSync(); });
+  if (act === 'ntitle' || act === 'nbody') { const f = act === 'ntitle' ? 'title' : 'body', nid = ARG, val = el.value; deb('note' + f + nid, () => { const n = S.notes[nid]; if (n) put(['notes', nid], Object.assign({}, n, { [f]: val }), { [f]: val }, true); }); }
+  if (act === 'review') { const day = el.dataset.day, val = el.value; deb('review' + day, () => put(['day', day, 'review'], { t: val }, null, true)); }
+  if (act === 'bgoal') { const bid = el.dataset.id, val = el.value; deb('bgoal' + bid, () => { const b = blk(bid); if (b) put(['blocks', bid], Object.assign({}, b, { goal: val }), { goal: val }, true); }); }
 });
 let qprevT = null;
 function paintQuickPrevSoft() { clearTimeout(qprevT); qprevT = setTimeout(() => { if (SHEET && SHEET.kind === 'quick') paintQuickPrev(); }, 250); }
@@ -1208,7 +1232,7 @@ function showQR() {
   const box = $('#qrbox'), l = location.origin + location.pathname + '#k=' + KEY;
   const draw = () => { box.innerHTML = '<div class="qr" id="qrc"></div><div class="small faint">Наведи камеру iPhone, открой ссылку в Safari.</div>'; new window.QRCode($('#qrc'), { text: l, width: 220, height: 220, correctLevel: window.QRCode.CorrectLevel.M }); };
   if (window.QRCode) { draw(); return; }
-  const s = document.createElement('script'); s.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js'; s.onload = draw; s.onerror = () => { box.innerHTML = '<div class="small warnc">Не загрузился генератор QR: скопируй ссылку кнопкой выше.</div>'; }; document.head.appendChild(s);
+  const s = document.createElement('script'); s.src = 'vendor/qrcode.min.js'; s.onload = draw; s.onerror = () => { box.innerHTML = '<div class="small warnc">Не загрузился генератор QR: скопируй ссылку кнопкой выше.</div>'; }; document.head.appendChild(s);
 }
 function exportData() {
   const d = clone(S); delete d.secrets; delete d.push;
@@ -1238,11 +1262,11 @@ async function boot() {
   if (aiList().length) aiPoll(0);
   setInterval(() => { if (document.visibilityState === 'visible') sync(); }, token() ? 30000 : 90000);
   setInterval(() => { if (document.visibilityState === 'visible' && !SHEET) renderSoft(); }, 30000);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { sync(); if (FOCUS) paintFocus(); } });
   window.addEventListener('online', () => sync());
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
-    navigator.serviceWorker.addEventListener('message', (e) => { const v = e.data && e.data.go; if (v && /^[a-z]+$/.test(v)) { if (SHEET) closeSheet(); if (v === 'voice') openQuick(); else go(v); } });
+    navigator.serviceWorker.addEventListener('message', (e) => { const v = e.data && e.data.go; if (v && /^[a-z]+$/.test(v)) { if (SHEET) closeSheet(); DAYV = ''; TRI = null; if (v === 'voice') openQuick(); else go(v); } });
   }
 }
 boot();
