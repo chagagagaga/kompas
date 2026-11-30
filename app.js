@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = '7304dd54db';
+const VER = '6bbccf5509';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -221,21 +221,32 @@ async function sync(force) {
 }
 
 /* ================= модель (как engine/logic.py) ================= */
-const QN = { 1: 'Сделать сейчас', 2: 'Запланировать', 3: 'Быстро или делегировать', 4: 'Убрать' };
-const QD = { 1: 'Важно и срочно. Делаешь сам и сегодня.', 2: 'Важно, не срочно. Здесь растёт жизнь: ставь время.', 3: 'Срочно, но не важно. Быстро закрыть или отдать.', 4: 'Не важно и не срочно. Удалить без жалости.' };
+const QN = { 1: 'Сделать сейчас', 2: 'Запланировать', 3: 'Быстро или отдать', 4: 'Не делать сейчас' };
+const QD = { 1: 'Важно и срочно. Делаешь сам и сегодня.', 2: 'Важно, не срочно. Здесь растёт жизнь: выбери в свои 3 на день.', 3: 'Срочно, но не важно. 5 минут или отдать.', 4: 'Не важно и не срочно. Не трать время: удали или «Потом».' };
 const blocks = () => Object.values((S && S.blocks) || {}).filter((b) => !b.del).sort((a, b) => (a.order || 99) - (b.order || 99));
 const blk = (id) => ((S && S.blocks) || {})[id];
+const bname = (id) => { const b = blk(id); return b ? b.name.split(' (')[0].split(':')[0] : ''; };
 const items = () => Object.values((S && S.items) || {}).filter((x) => x && !x.del);
+const UD = () => ((S && S.settings && S.settings.urgent_days !== undefined) ? +S.settings.urgent_days : 2);
 function itemImp(it) { if (it.imp !== undefined && it.imp !== null) return it.imp ? 1 : 0; const b = blk(it.b); return b && b.imp ? 1 : 0; }
 function effUrg(it, today) {
   if (it.urg) return true;
-  const ud = (S.settings && S.settings.urgent_days !== undefined) ? +S.settings.urgent_days : 2;
-  if (it.due && dBetween(today, it.due) <= ud) return true;
+  if (it.due && dBetween(today, it.due) <= UD()) return true;
   return it.today === today;
 }
 function quad(it, today) { const i = itemImp(it), u = effUrg(it, today || nowP().date); return i ? (u ? 1 : 2) : (u ? 3 : 4); }
 function isPaused(it) { const b = blk(it.b); if (!b) return false; if (b.paused) return true; const p = blk(b.parent); return !!(p && p.paused); }
-const isOpen = (it) => it && !it.del && it.st !== 'done' && it.st !== 'drop' && !it.rec && !isPaused(it);
+const isSat = (d) => new Date(d + 'T12:00:00Z').getUTCDay() === 6;
+/* Скрыто сейчас: «Потом», «Жду» (до даты), системы в будни (его правило: системы только по субботам). */
+function hiddenNow(it, today) {
+  today = today || nowP().date;
+  if (it.later) return 'later';
+  if (it.wait && (!it.due || it.due.slice(0, 10) > today)) return 'wait';
+  if (it.sys && !isSat(today)) return 'sys';
+  return '';
+}
+const isOpen = (it, today) => it && !it.del && it.st !== 'done' && it.st !== 'drop' && !it.rec && !isPaused(it) && !hiddenNow(it, today);
+const isTodo = (it) => it && !it.del && it.st !== 'done' && it.st !== 'drop' && !it.rec;
 const rows = () => (((S && S.schedule) || {}).rows || []).slice().sort((a, b) => m2(a.from) - m2(b.from));
 function curRow(hm) {
   const rs = rows(), m = m2(hm);
@@ -252,37 +263,54 @@ const rowBlocks = (r) => new Set(r ? (r.bs || (r.b ? [r.b] : [])) : []);
 function dayRec(day) { return ((S.day || {})[day || nowP().date]) || {}; }
 function cnt(id, day) { return +(((dayRec(day).cnt || {})[id] || {}).v || 0); }
 function chk(key, day) { const r = (dayRec(day).chk || {})[key]; return r ? r.v : 0; }
-function score(it, today, rb) {
+const LETTERS = 2300, EVENT = 4000;
+const isEventToday = (it, today, hm) => it.due && it.due.length > 10 && it.due.slice(0, 10) === today && m2(it.due.slice(11, 16)) + 60 >= m2(hm);
+/* Порядок «Сделай сейчас» (как logic.score): событие сегодня > срок сегодня > письма > горит > мои 3 > важное. */
+function score(it, today, rb, hm) {
   const q = quad(it, today);
   let s = { 1: 1000, 2: 500, 3: 200, 4: 0 }[q];
-  if (it.due) { const d = dBetween(today, it.due); s += d < 0 ? 300 : d === 0 ? 200 : d === 1 ? 100 : 0; }
-  if (it.today === today) s += 150;
+  if (it.due) {
+    const d = dBetween(today, it.due);
+    if (d === 0 && it.due.length > 10 && hm) { if (isEventToday(it, today, hm)) return EVENT; s += 300; }
+    else s += d < 0 ? 300 : d === 0 ? 1400 : d === 1 ? 100 : 0;
+  }
+  if (it.today === today) s += 600;
   if (it.b && rb.has(it.b)) s += 250;
   const b = blk(it.b); if (b) { const p = blk(b.parent) || b; s += Math.max(0, 10 - (+p.order || 10)) * 5; }
   return s;
 }
-function whyOf(it, today, rb, cr) {
+function untilTxt(hhmm, hm) { const d = m2(hhmm) - m2(hm); if (d <= 0) return 'идёт сейчас'; if (d < 60) return `через ${d} мин`; return `через ${Math.floor(d / 60)} ч ${d % 60 ? (d % 60) + ' мин' : ''}`.trim(); }
+function whyOf(it, today, rb, cr, hm) {
   const w = [];
-  if (it.due) { const d = dBetween(today, it.due); if (d < 0) w.push(`просрочено на ${-d} дн.`); else if (d === 0) w.push('срок сегодня'); else if (d === 1) w.push('срок завтра'); }
-  if (it.today === today) w.push('ты поставил на сегодня');
+  if (it.wait) w.push('ты ждал ответа: проверь, пришло ли');
+  if (it.due) {
+    const d = dBetween(today, it.due);
+    if (d === 0 && it.due.length > 10) w.push(`сегодня в ${it.due.slice(11, 16)}, ${untilTxt(it.due.slice(11, 16), hm)}`);
+    else if (d < 0) w.push(`просрочено на ${-d} дн.`); else if (d === 0) w.push('срок сегодня'); else if (d === 1) w.push('срок завтра');
+  }
+  if (it.today === today) w.push('в твоих 3 на сегодня');
   const q = quad(it, today);
   if (q === 1 && !w.length) w.push('важно и срочно');
-  if (q === 2) w.push('важно для цели');
-  if (it.b && rb.has(it.b) && cr.row) w.push(`сейчас по расписанию: ${cr.row.t}`);
+  if (q === 2 && !w.length) w.push('важно для цели');
+  if (it.b && rb.has(it.b) && cr.row) w.push('твой блок по расписанию');
   return w.join(' · ');
+}
+function lettersOpen(hm) {
+  const c = (S.counters || {}).letters; if (!c || !c.pri || c.del) return false;
+  const v = cnt('letters'), tg = +c.target || 5, m = m2(hm), snz = +(chk('snz:letters') || 0);
+  return v < tg && m >= 420 && m < 1380 && snz <= Date.now();
 }
 function tops(n = 5) {
   const { date: today, hm } = nowP(), cr = curRow(hm), rb = rowBlocks(cr.row), now = Date.now();
   const out = [];
-  for (const it of items()) if (isOpen(it) && (+it.snz || 0) <= now) out.push({ s: score(it, today, rb), it, why: whyOf(it, today, rb, cr) });
+  const ud = UD(), farPay = (it) => it.b === 'fin' && it.due && dBetween(today, it.due) > ud && it.today !== today;
+  for (const it of items()) if (isOpen(it, today) && (+it.snz || 0) <= now && !farPay(it)) out.push({ s: score(it, today, rb, hm), it, why: whyOf(it, today, rb, cr, hm) });
   const c = (S.counters || {}).letters;
-  if (c && c.pri && !c.del) {
-    const v = cnt('letters'), tg = +c.target || 5, m = m2(hm), snz = +(chk('snz:letters') || 0);
-    if (v < tg && m >= 420 && m < 1380 && snz <= now) out.push({ s: 1200, virt: 'letters', t: `${c.t}: ${v} из ${tg}`, why: c.why || 'правило дня' });
-  }
+  if (lettersOpen(hm)) out.push({ s: LETTERS, virt: 'letters', t: `${c.t}: ${cnt('letters')} из ${+c.target || 5}`, why: c.why || 'правило дня' });
   out.sort((a, b) => b.s - a.s);
   return out.slice(0, n);
 }
+const pinned = (today) => items().filter((it) => isTodo(it) && it.today === (today || nowP().date));
 
 /* ================= разбор быстрого ввода (как logic.parse_quick) ================= */
 /* Правила разбора по блокам лежат в зашифрованных данных (texts.classify): в открытом коде личных слов нет. */
@@ -367,7 +395,7 @@ let VIEW = LS.get('kompas_view', 'now'), ARG = LS.get('kompas_arg', ''), FILTER 
 function go(v, arg = '') { VIEW = v; ARG = arg; LS.set('kompas_view', v); LS.set('kompas_arg', arg); render(); window.scrollTo(0, 0); }
 const TABS = [['now', 'Сейчас'], ['matrix', 'Матрица'], ['blocks', 'Блоки'], ['day', 'День'], ['notes', 'Заметки']];
 function inboxItems() { return items().filter((it) => isOpen(it) && (!it.b || it.tri === 'pending')); }
-function q1Count() { const t = nowP().date; return items().filter((it) => isOpen(it) && quad(it, t) === 1).length; }
+function q1Count() { const t = nowP().date; return items().filter((it) => isOpen(it) && it.due && dBetween(t, it.due) < 0).length; }
 
 function paintSync() {
   const el = $('#sdot'); if (!el) return;
@@ -387,6 +415,7 @@ function renderTop() {
     <div class="brand"><img src="icons/icon-192.png" alt="">Компас</div>
     <div class="clock">${esc(dLabel(date))} · ${hm}</div>
     <div class="sp"></div>
+    <button class="btn sm pri desk-only" data-act="quick">+ Задача</button>
     <button class="icbtn" data-act="sync" aria-label="Синхронизация"><span id="sdot" class="syncdot"></span></button>
     <button class="icbtn" data-act="search" aria-label="Поиск">${ICON.search}</button>
     <button class="icbtn" data-act="go" data-v="settings" aria-label="Настройки">${ICON.gear}</button>`;
@@ -411,17 +440,19 @@ function render() {
   if (!S) return;
   applyTheme();
   renderTop(); renderNav();
-  const V = { now: vNow, matrix: vMatrix, blocks: vBlocks, block: vBlock, day: vDay, notes: vNotes, note: vNote, inbox: vInbox, settings: vSettings }[VIEW] || vNow;
+  const V = { now: vNow, matrix: vMatrix, blocks: vBlocks, block: vBlock, day: vDay, notes: vNotes, note: vNote, inbox: vInbox, settings: vSettings, opora: vOpora, triage: vTriage }[VIEW] || vNow;
+  document.body.dataset.view = VIEW;
   $('#main').innerHTML = banners() + V();
   $('#rail').innerHTML = railNow();
-  $('#fab').classList.toggle('hidden', VIEW === 'note' || VIEW === 'settings');
+  $('#fab').classList.toggle('hidden', ['note', 'settings', 'triage', 'opora'].includes(VIEW));
+  if (FOCUS && !$('#focus')) paintFocus();
   afterRender();
 }
 function applyTheme() { const th = LS.get('kompas_theme', 'auto'); if (th === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', th); }
 function banners() {
   let h = '';
   if (keyBad) h += `<div class="banner err">Ключ в ссылке не подходит к данным. Открой свежую ссылку с мини (команда <kbd>kompas link</kbd>).</div>`;
-  if (!token()) h += `<div class="banner warn"><div style="flex:1"><b>Только чтение.</b> Чтобы отмечать и добавлять задачи с любого устройства, подключи запись: 1 минута, один раз на все устройства.${Object.keys(PEND).length ? ` Правок ждут здесь: ${Object.keys(PEND).length}, они не потеряются.` : ''}</div><button data-act="go" data-v="settings" data-a="token">Подключить</button></div>`;
+  if (!token()) h += `<div class="banner warn slim"><div style="flex:1"><b>Только чтение</b>${Object.keys(PEND).length ? ` · ждут отправки: ${Object.keys(PEND).length}` : ''}</div><button data-act="go" data-v="settings" data-a="token">Подключить запись</button></div>`;
   else if (lastErr === 'token') h += `<div class="banner err"><div style="flex:1">GitHub не принял токен записи (истёк или без доступа к kompas). Правки сохранены здесь.</div><button data-act="go" data-v="settings" data-a="token">Заменить</button></div>`;
   const eng = S.engine || {};
   if (eng.u && Date.now() - eng.u > 50 * 60000) h += `<div class="banner warn">Движок на мини молчит ${ago(eng.u)}: Notion, Заметки и уведомления не обновляются. Проверь, включён ли мини.</div>`;
@@ -439,8 +470,11 @@ function itemRow(it, opt = {}) {
   if (dl && !done) meta.push(`<span class="due ${dl.cls}">${esc(dl.txt)}</span>`);
   if (it.today === t && !done) meta.push('<span>📌 сегодня</span>');
   if ((+it.snz || 0) > Date.now()) meta.push(`<span>⏰ до ${fmtTs(+it.snz).slice(-5)}</span>`);
-  if (it.src === 'notion') meta.push('<span>Notion</span>'); else if (it.src === 'apple') meta.push('<span>Заметки</span>');
   if (it.tri === 'pending') meta.push('<span class="warnc">разбираю…</span>');
+  if (it.wait && !done) meta.push('<span>⏳ жду</span>');
+  if (it.later && !done) meta.push('<span>💤 потом</span>');
+  if (it.sys && !done) meta.push('<span>🛠 по субботам</span>');
+  if (it.st === 'drop') meta.push('<span>🚫 не делаю</span>');
   if (it.n) meta.push('<span>✎</span>');
   return `<div class="it q${q}${done ? ' done' : ''}" data-id="${it.id}" draggable="${opt.drag ? 'true' : 'false'}"><button class="ck" data-act="done" data-id="${it.id}" aria-label="Готово"></button><div class="it-main" data-act="open" data-id="${it.id}"><div class="it-t">${esc(it.t)}</div><div class="it-m">${meta.join('')}</div></div></div>`;
 }
@@ -449,98 +483,212 @@ function list(arr, empty = 'Пусто', opt = {}, limit = 0) {
   const shown = limit ? arr.slice(0, limit) : arr;
   return shown.map((it) => itemRow(it, opt)).join('') + (limit && arr.length > limit ? `<div class="faint small" style="padding-top:6px">и ещё ${arr.length - limit}</div>` : '');
 }
-function sortScore(arr) { const { date: t, hm } = nowP(), rb = rowBlocks(curRow(hm).row); return arr.sort((a, b) => score(b, t, rb) - score(a, t, rb)); }
+function sortScore(arr) { const { date: t, hm } = nowP(), rb = rowBlocks(curRow(hm).row); return arr.sort((a, b) => score(b, t, rb, hm) - score(a, t, rb, hm)); }
 
-/* ================= экран «Сейчас» ================= */
-function rowCard() {
+/* ================= экран «Сейчас»: один экран, одно действие ================= */
+function fmtDate(ms) { const p = {}; new Intl.DateTimeFormat('en-GB', { timeZone: tz(), year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(ms)).forEach((x) => { p[x.type] = x.value; }); return `${p.year}-${p.month}-${p.day}`; }
+const OPEN = {};
+const det = (k, def) => ((k in OPEN ? OPEN[k] : def) ? 'open' : '');
+function schedCaption() {
   const { hm } = nowP(), cr = curRow(hm);
   if (!rows().length) return '';
-  const nx = cr.next ? `<div class="small muted" style="margin-top:6px">Дальше: <b>${esc(cr.next.from)}</b> ${esc(cr.next.t)}</div>` : '';
-  if (!cr.row) return `<div class="card"><div class="rowcard"><div class="tm">Свободно</div><div class="tt muted">Окно без расписания</div></div>${nx}</div>`;
+  const nx = cr.next ? ` · дальше ${esc(cr.next.from)} ${esc(cr.next.t.slice(0, 28))}` : '';
+  if (!cr.row) return `<div class="cap">Окно без расписания${nx}</div>`;
   const m = m2(hm); let len = cr.b - cr.a, pos = m - cr.a; if (len <= 0) len += 1440; if (pos < 0) pos += 1440;
   const pct = Math.max(0, Math.min(100, Math.round(pos / len * 100)));
-  const lst = (cr.row.list || []).map((x) => { const on = chk('sch:' + x.id); return `<div class="subi${on ? ' on' : ''}" data-act="chk" data-k="sch:${x.id}"><span class="ck${on ? ' on' : ''}"></span>${esc(x.t)}</div>`; }).join('');
-  return `<div class="card"><h3>Сейчас по расписанию<span class="r small">${esc(cr.row.from)}–${esc(cr.row.to || (cr.next ? cr.next.from : ''))}</span></h3><div class="tt" style="font-weight:650;font-size:16px">${esc(cr.row.t)}</div>${lst ? `<div class="sublist">${lst}</div>` : ''}<div class="bar"><i style="width:${pct}%"></i></div>${nx}</div>`;
+  return `<div class="cap" data-act="go" data-v="day"><span class="capbar"><i style="width:${pct}%"></i></span>${esc(cr.row.from)}–${esc(cr.row.to || (cr.next ? cr.next.from : ''))} · ${esc(cr.row.t.split(/[.(]/)[0].trim().slice(0, 40))}${nx}</div>`;
+}
+function lettersLine(isHero) {
+  const c = (S.counters || {}).letters; if (!c || c.del) return '';
+  const v = cnt('letters'), tg = +c.target || 5, r = cnt('replies');
+  return `<div class="lline${v >= tg ? ' ok' : ''}"><span>✉️ ${esc(c.t)}: <b>${v}</b> из ${tg}${r ? ` · ответили ${r}` : ''}</span>${isHero ? '' : `<button class="btn sm ok" data-act="bump" data-id="letters" data-d="1">+1</button>`}<button class="btn sm" data-act="bump" data-id="replies" data-d="1" title="Ответили">+ответ</button></div>`;
 }
 function heroCard() {
   const tp = tops(4);
-  if (!tp.length) return `<div class="hero q2"><div class="lbl">Сделай сейчас</div><div class="ttl">Горящего нет. Возьми важное из «Запланировать» или отдохни.</div></div>`;
+  if (!tp.length) return `<div class="hero q2">${schedCaption()}<div class="lbl">Сделай сейчас</div><div class="ttl">Горящего нет. Возьми одно из «Мои 3» или отдохни.</div>${lettersLine(false)}</div>`;
   const a = tp[0], t = nowP().date;
   const q = a.virt ? 1 : quad(a.it, t);
   const ttl = a.virt ? a.t : a.it.t;
+  const r = cnt('replies');
   const acts = a.virt
-    ? `<button class="btn ok" data-act="bump" data-id="letters" data-d="1">+1 отправил</button><button class="btn" data-act="snzl">Позже (2 ч)</button>`
-    : `<button class="btn ok" data-act="done" data-id="${a.it.id}">✓ Сделал</button><button class="btn" data-act="snz" data-id="${a.it.id}">Позже (2 ч)</button><button class="btn" data-act="open" data-id="${a.it.id}">Открыть</button>`;
-  const rest = tp.slice(1).map((x, i) => `<div ${x.virt ? '' : `data-act="open" data-id="${x.it.id}"`}>${i + 2}) ${esc(x.virt ? x.t : x.it.t)}</div>`).join('');
+    ? `<button class="btn ok" data-act="bump" data-id="letters" data-d="1">+1 отправил</button><button class="btn" data-act="bump" data-id="replies" data-d="1">+ ответили${r ? ' · ' + r : ''}</button><button class="btn" data-act="later" data-id="letters">Позже</button>`
+    : `<button class="btn ok" data-act="done" data-id="${a.it.id}">✓ Сделал</button><button class="btn" data-act="focus" data-id="${a.it.id}">▶ Фокус</button><button class="btn" data-act="later" data-id="${a.it.id}">Позже</button>`;
+  const rest = tp.slice(1).filter((x) => !x.virt && x.it.today !== t).slice(0, 2).map((x, i) => `<div data-act="open" data-id="${x.it.id}"><span class="faint">${i + 2})</span> ${esc(x.it.t)}</div>`).join('');
   const b = a.virt ? blk(((S.counters || {}).letters || {}).b) : blk(a.it.b);
-  return `<div class="hero q${q}"><div class="lbl">Сделай сейчас${b ? ' · ' + esc(b.emoji + ' ' + b.name.split(' (')[0].split(':')[0]) : ''}</div><div class="ttl">${esc(ttl)}</div><div class="why">${esc(a.why || QN[q])}</div><div class="acts">${acts}</div>${rest ? `<div class="next3">${rest}</div>` : ''}</div>`;
+  return `<div class="hero q${q}">${schedCaption()}<div class="lbl">Сделай сейчас${b ? ' · ' + esc(b.emoji + ' ' + bname(b.id)) : ''}</div><div class="ttl" ${a.virt ? '' : `data-act="open" data-id="${a.it.id}"`}>${esc(ttl)}</div><div class="why">${esc(a.why || QN[q])}</div><div class="acts">${acts}</div>${a.virt ? '' : lettersLine(false)}${rest ? `<div class="next3">${rest}</div>` : ''}</div>`;
 }
-function countersCard() {
-  const cs = Object.values(S.counters || {}).filter((c) => !c.del).sort((a, b) => (a.ord || 9) - (b.ord || 9));
-  if (!cs.length) return '';
-  return `<div class="card"><h3>Цифра дня</h3><div class="ctrs">${cs.map((c) => { const v = cnt(c.id), tg = +c.target || 0; return `<div class="ctr${tg && v >= tg ? ' done' : ''}"><div class="v">${v}${tg ? `<small>/${tg}</small>` : ''}</div><div class="n">${esc(c.t)}</div><div class="pm"><button class="plus" data-act="bump" data-id="${c.id}" data-d="1">+1</button><button data-act="bump" data-id="${c.id}" data-d="-1">−</button></div></div>`; }).join('')}</div></div>`;
+function myDayCard(day) {
+  const t = nowP().date; day = day || t;
+  const pins = pinned(day).sort((x, y) => (x.c || 0) - (y.c || 0));
+  const done = items().filter((it) => it.today === day && it.st === 'done');
+  const all = pins.concat(done);
+  const head = day === t ? 'Мои 3 на сегодня' : 'Мои 3 на завтра';
+  if (!all.length) return `<div class="card my3 empty3"><h3>${head}</h3><div class="muted small">Выбери до 3 главных. Остальное подождёт: так меньше шума.</div><button class="btn pri" data-act="pick3" data-day="${day}" style="margin-top:10px">Выбрать 3</button></div>`;
+  return `<div class="card my3"><h3>${head}<span class="r small">${done.length} из ${all.length}${all.length < 3 ? ` · <span class="lnk" data-act="pick3" data-day="${day}">+ выбрать</span>` : ` · <span class="lnk" data-act="pick3" data-day="${day}">изменить</span>`}</span></h3>${all.map((it) => itemRow(it, { noq: true })).join('')}</div>`;
+}
+function linkRow(icon, html, act) { return `<div class="lrow" ${act}><span class="li-i">${icon}</span><span class="li-t">${html}</span><span class="faint">›</span></div>`; }
+function payments(days) { const t = nowP().date; return items().filter((it) => isOpen(it) && it.b === 'fin' && it.due && dBetween(t, it.due) <= days).sort((a, b) => (a.due < b.due ? -1 : 1)); }
+function eventsAhead(days) { const { date: t, hm } = nowP(); return items().filter((it) => isTodo(it) && it.due && it.due.length > 10 && dBetween(t, it.due) >= 0 && dBetween(t, it.due) <= days && !(it.due.slice(0, 10) === t && !isEventToday(it, t, hm))).sort((a, b) => (a.due < b.due ? -1 : 1)); }
+function linksCard() {
+  const { date: t, hm } = nowP(), h = [];
+  const evs = eventsAhead(14).filter((it) => it.due.slice(0, 10) !== t), ev = evs[0];
+  if (ev) { const d = dBetween(t, ev.due); h.push(linkRow('📅', `<b>${esc(ev.t.split(' (')[0])}</b> · ${esc(dLabel(ev.due))} ${esc(ev.due.slice(11, 16))} · <span class="warnc">${d === 1 ? 'завтра' : `через ${d} дн.`}</span>${evs.length > 1 ? ` · ещё ${evs.length - 1}` : ''}`, evs.length > 1 ? 'data-act="list" data-k="events"' : `data-act="open" data-id="${ev.id}"`)); }
+  const hot = items().filter((it) => isOpen(it) && quad(it, t) === 1 && (+it.snz || 0) <= Date.now());
+  if (hot.length) h.push(linkRow('🔥', `Горит: <b>${hot.length}</b>${hot.filter((it) => it.due && dBetween(t, it.due) < 0).length ? ` · <span class="errc">просрочено ${hot.filter((it) => it.due && dBetween(t, it.due) < 0).length}</span>` : ''}`, 'data-act="go" data-v="matrix"'));
+  const pay = payments(7);
+  if (pay.length) h.push(linkRow('💳', `Платёж: ${esc(dueLabel(pay[0].due).txt)} · ${esc(pay[0].t.slice(0, 34))}${pay.length > 1 ? ` · ещё ${pay.length - 1} за неделю` : ''}`, 'data-act="list" data-k="pay"'));
+  const wt = items().filter((it) => isTodo(it) && it.wait && hiddenNow(it, t) === 'wait');
+  if (wt.length) h.push(linkRow('⏳', `Жду ответа: <b>${wt.length}</b>`, 'data-act="list" data-k="wait"'));
+  const c = (S.systems || {}).content, lt = (S.counters || {}).letters;
+  const lettersDone = !lt || cnt('letters') >= (+lt.target || 5);
+  if (c && c.waiting && lettersDone) h.push(linkRow('🎬', `Ждут проверки: <b>${c.waiting}</b> роликов${c.scripts ? `, ${c.scripts} сценариев` : ''}`, 'data-act="list" data-k="content"'));
+  const inb = inboxItems().length;
+  if (inb) h.push(linkRow('📥', `Входящие без блока: <b>${inb}</b>`, 'data-act="go" data-v="inbox"'));
+  return h.length ? `<div class="card links">${h.join('')}</div>` : '';
+}
+function notNow() {
+  const t = nowP().date, ts = items().filter(isTodo);
+  return {
+    sys: isSat(t) ? [] : ts.filter((it) => it.sys && !isPaused(it)),
+    later: ts.filter((it) => it.later && !isPaused(it)),
+    q4: ts.filter((it) => isOpen(it) && quad(it, t) === 4),
+    paused: blocks().filter((b) => b.paused),
+    rules: (((S.texts || {}).rules || {}).list || []).filter((r) => /только по субботам|не переписываю|^не /i.test(r)),
+  };
+}
+function notNowLine() {
+  const n = notNow(), p = [];
+  if (n.sys.length) p.push(`системы — по субботам (${n.sys.length})`);
+  n.paused.forEach((b) => p.push(`${b.name.split(' (')[0]} — пауза`));
+  if (n.later.length) p.push(`потом (${n.later.length})`);
+  if (n.q4.length) p.push(`не важно (${n.q4.length})`);
+  return p.join(' · ');
+}
+function oporaLine() {
+  const cp = ((S.texts || {}).compass || {}).sections || [], mantra = ((S.texts || {}).mantra || {}).list || [];
+  const head = cp[0] && cp[0].lines[0] ? cp[0].lines[0] : (mantra[0] || '');
+  const nn = notNowLine();
+  return `<div class="card opora1" data-act="go" data-v="opora"><div class="o-h">🧭 Опора<span class="faint" style="margin-left:auto">›</span></div>${head ? `<div class="o-t">${esc(head)}</div>` : ''}${nn ? `<div class="o-n">🚫 Не делаю сейчас: ${esc(nn)}</div>` : ''}</div>`;
 }
 function vNow() {
   const t = nowP().date;
-  const hot = sortScore(items().filter((it) => isOpen(it) && quad(it, t) === 1));
-  const todayIt = sortScore(items().filter((it) => isOpen(it) && it.today === t && quad(it, t) !== 1));
-  const doneToday = items().filter((it) => it.st === 'done' && it.done_at && new Date(it.done_at).toISOString().slice(0, 10) >= addD(t, -1) && fmtDate(it.done_at) === t);
-  return rowCard() + heroCard() + countersCard() +
-    `<div class="card"><h3><span class="qdot q1"></span>Горит: важно и срочно<span class="r">${hot.length}</span></h3>${list(hot, 'Ничего не горит 👌', {}, 12)}</div>` +
-    (todayIt.length ? `<div class="card"><h3>📌 На сегодня</h3>${list(todayIt)}</div>` : '') +
-    `<div class="rail-hide">${railNow()}</div>` +
-    (doneToday.length ? `<details class="card"><summary>Сделано сегодня · ${doneToday.length}</summary>${list(doneToday, '', { noq: true })}</details>` : '');
+  const doneToday = items().filter((it) => it.st === 'done' && it.done_at && fmtDate(it.done_at) === t);
+  return heroCard() + myDayCard() + linksCard() + `<div class="rail-hide">${oporaLine()}</div>` +
+    (doneToday.length ? `<details class="card" data-k="doneToday" ${det('doneToday', false)}><summary>Сделано сегодня · ${doneToday.length}</summary>${list(doneToday, '', { noq: true })}</details>` : '');
 }
-function fmtDate(ms) { const p = {}; new Intl.DateTimeFormat('en-GB', { timeZone: tz(), year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(ms)).forEach((x) => { p[x.type] = x.value; }); return `${p.year}-${p.month}-${p.day}`; }
-function waitCard() {
-  const c = (S.systems || {}).content, inb = inboxItems().length;
-  const rowsH = [];
-  if (c) rowsH.push(`<div class="tl-day" title="${esc((c.list || []).join(', '))}"><div class="tl-d">🎬 Контент</div><div class="tl-t"><b>${c.waiting}</b> роликов${c.scripts ? `, <b>${c.scripts}</b> сценариев` : ''} ждут проверки<div class="small faint">${esc((c.list || []).slice(0, 6).join(', '))}${(c.list || []).length > 6 ? '…' : ''} · данные ${ago(c.mod)}</div></div></div>`);
-  if (inb) rowsH.push(`<div class="tl-day" data-act="go" data-v="inbox"><div class="tl-d">📥 Входящие</div><div class="tl-t"><b>${inb}</b> без блока: разобрать</div></div>`);
-  if (!rowsH.length) return '';
-  return `<div class="card"><h3>Ждут твоих рук</h3>${rowsH.join('')}</div>`;
-}
-function deadlinesCard(days = 21) {
+function deadlinesCard(days = 7) {
   const t = nowP().date;
   const arr = items().filter((it) => isOpen(it) && it.due && dBetween(t, it.due) <= days).sort((a, b) => (a.due < b.due ? -1 : 1));
-  if (!arr.length) return `<div class="card"><h3>Сроки на 3 недели</h3><div class="empty">Сроков нет</div></div>`;
-  return `<div class="card"><h3>Сроки на 3 недели<span class="r">${arr.length}</span></h3>${arr.map((it) => { const d = dBetween(t, it.due); const cls = d < 0 ? 'over' : d === 0 ? 'today' : ''; return `<div class="tl-day" data-act="open" data-id="${it.id}"><div class="tl-d ${cls}">${d < 0 ? 'просрочено' : d === 0 ? 'сегодня' : esc(dLabel(it.due))}${it.due.length > 10 ? '<br>' + esc(it.due.slice(11, 16)) : ''}</div><div class="tl-t">${esc(it.t)}<div class="small faint">${bchip(it.b)}</div></div></div>`; }).join('')}</div>`;
+  if (!arr.length) return '';
+  return `<div class="card"><h3>Сроки на неделю<span class="r">${arr.length}</span></h3>${arr.map((it) => { const d = dBetween(t, it.due); const cls = d < 0 ? 'over' : d === 0 ? 'today' : ''; return `<div class="tl-day" data-act="open" data-id="${it.id}"><div class="tl-d ${cls}">${d < 0 ? 'просрочено' : d === 0 ? 'сегодня' : esc(dLabel(it.due))}${it.due.length > 10 ? '<br>' + esc(it.due.slice(11, 16)) : ''}</div><div class="tl-t">${esc(it.t)}<div class="small faint">${bchip(it.b)}</div></div></div>`; }).join('')}</div>`;
 }
-/* Опора: разделы заметки «Я опять нафиг в путанице» дословно (движок тянет живьём) + мантра и правила из Notion. */
-function whyCard() {
-  const tx = S.texts || {}, mantra = (tx.mantra || {}).list || [], rules = (tx.rules || {}).list || [];
+/* Опора: разделы заметки «Я опять нафиг в путанице» дословно + «Не делаю сейчас» + мантра и правила из Notion. */
+function oporaBody() {
+  const tx = S.texts || {}, mantra = (tx.mantra || {}).list || [], rules = (tx.rules || {}).list || [], relief = (tx.relief || {}).list || [];
   const cp = tx.compass || {}, secs = cp.sections || [];
   const goals = Object.values(S.goals || {}).filter((g) => !g.del).sort((a, b) => (a.ord || 9) - (b.ord || 9));
-  if (!mantra.length && !goals.length && !secs.length) return '';
   const known = /^(базовая логика|цели|действия|деньги)/i;
   const head = secs[0] && !known.test(secs[0].h) ? secs[0] : null;
-  const body = secs.filter((x) => x !== head && x.lines.length && !/^действия/i.test(x.h));
+  const titles = items().filter((it) => !it.del).map((it) => (it.t || '').toLowerCase().slice(0, 15));
+  const body = secs.filter((x) => x !== head && x.lines.length && !/^действия/i.test(x.h))
+    .map((x) => Object.assign({}, x, { lines: /^деньги/i.test(x.h) ? x.lines.filter((l) => !titles.includes(l.toLowerCase().slice(0, 15))) : x.lines }))
+    .filter((x) => x.lines.length);
   const noteGoals = secs.some((x) => /^цели/i.test(x.h));
   const ul = (arr) => `<ul class="rules">${arr.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
-  const open = LS.get('kompas_why', '1') === '1';
-  return `<details class="card why" ${open ? 'open' : ''}><summary>Опора: базовая логика и цели</summary>
-    ${head ? `<div class="whyhead">${esc(head.h)}${head.lines.length ? '<br><b>' + esc(head.lines.join(' ')) + '</b>' : ''}</div>` : ''}
+  const n = notNow();
+  const nn = [];
+  n.rules.forEach((r) => nn.push(`<li>${esc(r)}</li>`));
+  n.paused.forEach((b) => nn.push(`<li>${esc(b.emoji + ' ' + b.name)} — на паузе</li>`));
+  const grp = (title, arr) => arr.length ? `<details data-k="nn-${title}" ${det('nn-' + title, false)}><summary class="small">${esc(title)} · ${arr.length}</summary>${list(arr, '', { noq: true })}</details>` : '';
+  return `${head ? `<div class="whyhead">${esc(head.h)}${head.lines.length ? '<br><b>' + esc(head.lines.join(' ')) + '</b>' : ''}</div>` : ''}
     ${body.map((x) => `<div class="sec-t">${esc(x.h)}</div>${ul(x.lines)}`).join('')}
     ${!noteGoals && goals.length ? `<div class="sec-t">Цели</div><ol class="goals">${goals.map((g) => `<li>${esc(g.t)}</li>`).join('')}</ol>` : ''}
+    <div class="sec-t">🚫 Не делаю сейчас</div>${nn.length ? `<ul class="rules">${nn.join('')}</ul>` : ''}
+    ${grp('Системы — только по субботам', n.sys)}${grp('Потом', n.later)}${grp('Не важно и не срочно', n.q4)}
+    ${relief.length ? `<div class="sec-t">Что сделает жизнь легче</div>${ul(relief)}` : ''}
     ${mantra.length ? `<div class="sec-t">Мантра</div><div class="mantra">${mantra.map((p) => `<p>${esc(p)}</p>`).join('')}</div>` : ''}
     ${rules.length ? `<div class="sec-t">Правила</div>${ul(rules)}` : ''}
-    ${cp.note ? `<div class="small faint" style="margin-top:10px"><span class="lnk" data-act="go" data-v="note" data-a="${esc(cp.note)}">Заметка целиком</span> · изменена ${fmtTs(cp.mod)} · правь в Заметках, сюда подтянется само</div>` : ''}</details>`;
+    ${cp.note ? `<div class="small faint" style="margin-top:10px"><span class="lnk" data-act="go" data-v="note" data-a="${esc(cp.note)}">Заметка целиком</span> · изменена ${fmtTs(cp.mod)} · правь в Заметках, сюда подтянется само</div>` : ''}`;
 }
-function railNow() { return waitCard() + deadlinesCard() + whyCard(); }
+function vOpora() { return `<button class="back" data-act="go" data-v="now">‹ Сейчас</button><div class="h1">🧭 Опора</div><div class="sub">Когда туман: перечитай и сделай одно действие из «Сейчас».</div><div class="card why">${oporaBody()}</div>`; }
+function railNow() {
+  if (VIEW === 'matrix' || VIEW === 'triage') return '';
+  const c = (S.systems || {}).content;
+  const cont = c && c.waiting ? `<div class="card"><h3>Ждут твоих рук</h3><div class="small"><b>${c.waiting}</b> роликов${c.scripts ? `, <b>${c.scripts}</b> сценариев` : ''} ждут проверки<div class="faint">${esc((c.list || []).slice(0, 8).join(', '))}${(c.list || []).length > 8 ? '…' : ''}</div></div></div>` : '';
+  return deadlinesCard(7) + `<details class="card why" data-k="why" ${det('why', true)}><summary>🧭 Опора и «не делаю сейчас»</summary>${oporaBody()}</details>` + cont;
+}
+
+/* ================= фокус: одна задача, таймер ================= */
+let FOCUS = null, focusTick = null, wakeLock = null;
+try { FOCUS = JSON.parse(LS.get('kompas_focus', 'null')); } catch (e) { FOCUS = null; }
+function startFocus(id, mins) { FOCUS = { id, start: Date.now(), dur: (mins || 25) * 60000 }; LS.set('kompas_focus', JSON.stringify(FOCUS)); paintFocus(); }
+function stopFocus() { FOCUS = null; LS.del('kompas_focus'); clearInterval(focusTick); const el = $('#focus'); if (el) el.remove(); if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; } }
+function paintFocus() {
+  if (!FOCUS || !S) return;
+  const it = (S.items || {})[FOCUS.id]; if (!it || it.st === 'done') { stopFocus(); return; }
+  let el = $('#focus'); if (!el) { el = document.createElement('div'); el.id = 'focus'; document.body.appendChild(el); }
+  const b = blk(it.b);
+  el.innerHTML = `<div class="f-in"><div class="f-b">${b ? esc(b.emoji + ' ' + bname(b.id)) : 'Фокус'}</div><div class="f-t">${esc(it.t)}</div>${it.n ? `<div class="f-n">${md(it.n)}</div>` : ''}<div class="f-time" id="ftime"></div><div class="f-d">${[25, 50, 90].map((m) => `<button class="chip ${FOCUS.dur === m * 60000 ? 'on' : ''}" data-act="fdur" data-m="${m}">${m} мин</button>`).join('')}</div><div class="f-a"><button class="btn ok" data-act="fdone">✓ Сделал</button><button class="btn" data-act="fstop">Выйти</button></div><div class="small faint">Телефон не гаснет, пока открыт фокус. Остальное подождёт.</div></div>`;
+  const tick = () => { const left = FOCUS.start + FOCUS.dur - Date.now(), e = $('#ftime'); if (!e) return; if (left <= 0) { e.textContent = 'Время вышло'; e.classList.add('over'); if (!FOCUS.buzz) { FOCUS.buzz = 1; try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (x) { /* */ } } return; } const m = Math.floor(left / 60000), sec = Math.floor(left % 60000 / 1000); e.textContent = `${m}:${String(sec).padStart(2, '0')}`; };
+  tick(); clearInterval(focusTick); focusTick = setInterval(tick, 1000);
+  if ('wakeLock' in navigator && !wakeLock) navigator.wakeLock.request('screen').then((w) => { wakeLock = w; }).catch(() => {});
+}
 
 /* ================= матрица ================= */
 function filterChips() {
   return `<div class="chips scroll" style="margin-bottom:12px"><button class="chip ${!FILTER ? 'on' : ''}" data-act="filter" data-b="">Все</button>${blocks().filter((b) => !b.paused).map((b) => `<button class="chip ${FILTER === b.id ? 'on' : ''}" data-act="filter" data-b="${b.id}">${esc(b.emoji)} ${esc(b.name.split(' (')[0].split(':')[0])}</button>`).join('')}</div>`;
 }
+function triageQueue() {
+  const t = nowP().date, wk = Date.now() - 7 * 864e5;
+  const q = items().filter((it) => isOpen(it, t) && it.today !== t && (+it.rv || 0) < wk && quad(it, t) !== 1 && !(it.b === 'fin' && it.due));
+  const ord = { 4: 0, 3: 1, 2: 2 };
+  return q.sort((x, y) => ord[quad(x, t)] - ord[quad(y, t)] || (x.c || 0) - (y.c || 0));
+}
 function vMatrix() {
-  const t = nowP().date;
+  const t = nowP().date, ud = UD();
   const all = items().filter((it) => isOpen(it) && (!FILTER || it.b === FILTER || (blk(it.b) || {}).parent === FILTER));
   const by = { 1: [], 2: [], 3: [], 4: [] };
   all.forEach((it) => by[quad(it, t)].push(it));
   Object.values(by).forEach(sortScore);
-  return `<div class="h1">Матрица Эйзенхауэра</div><div class="sub">Важное двигает к целям. Срочное требует ответа сейчас. Срок ближе 2 дней делает задачу срочной сама.</div>` + filterChips() +
+  const later = (it) => it.due && dBetween(t, it.due) > ud;
+  const tq = triageQueue().length;
+  const panel = (q) => {
+    const now = q === 2 ? by[q].filter((it) => !later(it)) : by[q], dated = q === 2 ? by[q].filter(later) : [];
+    return `<div class="qp q${q}" id="qp${q}" data-q="${q}"><h4><span class="qdot q${q}"></span>${QN[q]}<span class="faint small" style="margin-left:auto">${by[q].length}</span></h4><div class="qd">${QD[q]}</div>${list(now, q === 4 ? 'Пусто, и это хорошо' : dated.length ? 'Без срока — пусто' : 'Пусто', { drag: true, noq: true })}${dated.length ? `<details data-k="mx-dated" ${det('mx-dated', false)}><summary class="small">📅 Со сроком позже · ${dated.length}</summary>${list(dated, '', { drag: true, noq: true })}</details>` : ''}<input class="qadd" data-q="${q}" placeholder="+ задача сюда (Enter)"></div>`;
+  };
+  return `<div class="h1">Матрица</div><div class="sub">Важно = двигает к целям. Срочно = срок ближе ${ud} дн. или «в мои 3». Скрыто: «Потом», «Жду», системы в будни.</div>` +
+    (tq ? `<button class="tribtn" data-act="go" data-v="triage">🧹 Разобрать по одной · ${tq}<span class="faint small">оставить, потом или не делаю</span></button>` : '') + filterChips() +
     `<div class="qtiles">${[1, 2, 3, 4].map((q) => `<button class="qt q${q}" data-act="scrollq" data-q="${q}"><b>${by[q].length}</b><span>${QN[q]}</span></button>`).join('')}</div>` +
-    `<div class="qgrid">${[1, 2, 3, 4].map((q) => `<div class="qp q${q}" id="qp${q}" data-q="${q}"><h4><span class="qdot q${q}"></span>${QN[q]}<span class="faint small" style="margin-left:auto">${by[q].length}</span></h4><div class="qd">${QD[q]}</div>${list(by[q], q === 4 ? 'Пусто, и это хорошо' : 'Пусто', { drag: true, noq: true })}<input class="qadd" data-q="${q}" placeholder="+ задача сюда (Enter)"></div>`).join('')}</div>`;
+    `<div class="qgrid">${[1, 2, 3, 4].map(panel).join('')}</div>`;
+}
+
+/* ================= разбор по одной ================= */
+let TRI = null;
+function vTriage() {
+  if (!TRI) TRI = { ids: triageQueue().map((it) => it.id), i: 0, n: { keep: 0, later: 0, drop: 0, pin: 0, done: 0 } };
+  while (TRI.i < TRI.ids.length) { const it = S.items[TRI.ids[TRI.i]]; if (it && isTodo(it)) break; TRI.i++; }
+  const total = TRI.ids.length;
+  if (TRI.i >= total) {
+    const n = TRI.n;
+    return `<button class="back" data-act="trexit">‹ Матрица</button><div class="h1">🧹 Готово</div><div class="card"><div style="font-size:17px;font-weight:650">В голове стало чище.</div><div class="muted" style="margin-top:6px">Оставил ${n.keep} · в мои 3: ${n.pin} · потом: ${n.later} · не делаю: ${n.drop} · уже сделано: ${n.done}</div><button class="btn pri" data-act="trexit" style="margin-top:12px">К матрице</button></div>`;
+  }
+  const it = S.items[TRI.ids[TRI.i]], t = nowP().date, q = quad(it, t), dl = dueLabel(it.due), b = blk(it.b);
+  return `<button class="back" data-act="trexit">‹ Матрица</button><div class="h1">🧹 Разбор · ${TRI.i + 1} из ${total}</div><div class="sub">Одна задача — одно решение. Не думай долго: первое честное.</div>
+    <div class="bar" style="margin-bottom:14px"><i style="width:${Math.round(TRI.i / total * 100)}%"></i></div>
+    <div class="card tri q${q}"><div class="small muted">${b ? esc(b.emoji + ' ' + bname(b.id)) : 'Входящие'} · ${QN[q]}${dl ? ' · ' + esc(dl.txt) : ''}</div><div class="tri-t">${esc(it.t)}</div>${it.n ? `<div class="small muted">${esc(it.n.slice(0, 200))}</div>` : ''}</div>
+    <div class="trigrid"><button class="btn ok" data-act="tri" data-r="keep">✓ Оставить<small>важно, сделаю</small></button><button class="btn" data-act="tri" data-r="pin">📌 В мои 3<small>сегодня</small></button><button class="btn" data-act="tri" data-r="later">💤 Потом<small>убрать с глаз</small></button><button class="btn red" data-act="tri" data-r="drop">🚫 Не делаю<small>честно отпустить</small></button></div>
+    <div class="rowf" style="justify-content:center;margin-top:10px"><button class="btn sm" data-act="tri" data-r="done">Уже сделано</button><button class="btn sm" data-act="tri" data-r="skip">Пропустить</button><button class="btn sm" data-act="open" data-id="${it.id}">Изменить</button></div>`;
+}
+function triAct(r) {
+  const it = S.items[TRI.ids[TRI.i]]; if (!it) return;
+  const t = nowP().date;
+  if (r === 'keep') setItem(it.id, { rv: Date.now() });
+  if (r === 'pin') { if (pinned(t).length >= 3) { toast('В твоих 3 уже 3 задачи'); return; } setItem(it.id, { today: t, rv: Date.now() }); }
+  if (r === 'later') setItem(it.id, { later: 1, rv: Date.now() });
+  if (r === 'drop') setItem(it.id, { st: 'drop', rv: Date.now(), done_at: Date.now() });
+  if (r === 'done') setItem(it.id, { st: 'done', done_at: Date.now() });
+  if (TRI.n[r] !== undefined) TRI.n[r]++;
+  TRI.i++; render();
 }
 
 /* ================= блоки ================= */
@@ -578,6 +726,7 @@ function vBlock() {
 }
 
 /* ================= день ================= */
+function pausedText(t) { const b = blk(classify(t)); return !!(b && (b.paused || (blk(b.parent) || {}).paused)); }
 function vDay() {
   const today = nowP().date, day = DAYV || today, isToday = day === today, { hm } = nowP(), cr = isToday ? curRow(hm) : { row: null };
   const rs = rows();
@@ -585,21 +734,24 @@ function vDay() {
     const on = chk('row:' + r.id, day);
     const end = r.to || (rs[(i + 1) % rs.length] || {}).from || '';
     const past = isToday && !(cr.row && cr.row.id === r.id) && m2(end) !== null && m2(end) > m2(r.from) && m2(end) <= m2(hm);
-    const lst = (r.list || []).map((x) => { const o = chk('sch:' + x.id, day); return `<div class="subi${o ? ' on' : ''}" data-act="chk" data-k="sch:${x.id}" data-day="${day}"><span class="ck${o ? ' on' : ''}"></span>${esc(x.t)}</div>`; }).join('');
+    const lst = (r.list || []).filter((x) => !pausedText(x.t)).map((x) => { const o = chk('sch:' + x.id, day); return `<div class="subi${o ? ' on' : ''}" data-act="chk" data-k="sch:${x.id}" data-day="${day}"><span class="ck${o ? ' on' : ''}"></span>${esc(x.t)}</div>`; }).join('');
     return `<div class="trow${cr.row && cr.row.id === r.id ? ' now' : ''}${past ? ' past' : ''}"><div class="tm">${esc(r.from)}${end ? '–' + esc(end) : ''}</div><div class="tt"><div class="t"><span class="ck${on ? ' on' : ''}" data-act="chk" data-k="row:${r.id}" data-day="${day}" style="cursor:pointer"></span><span>${esc(r.t)}</span></div>${lst ? `<div class="sublist">${lst}</div>` : ''}</div></div>`;
   }).join('');
-  const recs = items().filter((it) => it.rec && !it.del && !isPaused(it));
+  const recs = items().filter((it) => it.rec && !it.del && !isPaused(it) && !pausedText(it.t));
   const doneDay = items().filter((it) => it.st === 'done' && it.done_at && fmtDate(it.done_at) === day);
   const rv = (dayRec(day).review || {}).t || '';
   const week = [];
   for (let i = 6; i >= 0; i--) { const d = addD(today, -i), v = cnt('letters', d), tg = +((S.counters || {}).letters || {}).target || 5; week.push(`<div class="${v >= tg ? 'goal' : ''}"><span>${v}</span><i style="height:${Math.min(100, v / tg * 100)}%"></i><span>${WD[new Date(d + 'T12:00:00Z').getUTCDay()]}</span></div>`); }
+  const evening = isToday && m2(hm) >= 18 * 60;
+  const review = `<div class="card"><h3>Итог дня</h3><textarea class="ta" data-act="review" data-day="${day}" placeholder="Одна-две строки: что сделал, что понял">${esc(rv)}</textarea>
+    <div class="small faint" style="margin-top:6px">Письма: ${cnt('letters', day)} · ответили: ${cnt('replies', day)} · задач закрыто: ${doneDay.length}</div></div>`;
   return `<div class="dnav"><button class="btn sm" data-act="dnav" data-d="-1">‹</button><div class="d">${isToday ? 'Сегодня, ' : ''}${esc(dLabel(day))}</div><button class="btn sm" data-act="dnav" data-d="1" ${isToday ? 'disabled' : ''}>›</button></div>
+    ${evening ? review + myDayCard(addD(today, 1)) : ''}
     <div class="card"><h3>Расписание${(S.schedule || {}).src === 'notion' ? ' · из Notion' : ''}<span class="r"><button class="btn sm" data-act="sched">Изменить</button></span></h3>${tl || '<div class="empty">Расписания нет</div>'}</div>
-    ${recs.length ? `<div class="card"><h3>Каждый день по блокам</h3>${recs.map((it) => { const o = chk('it:' + it.id, day); return `<div class="subi${o ? ' on' : ''}" data-act="chk" data-k="it:${it.id}" data-day="${day}" style="padding:4px 0"><span class="ck${o ? ' on' : ''}"></span>${esc(it.t)}</div>`; }).join('')}</div>` : ''}
-    <div class="card"><h3>Письма за неделю</h3><div class="week">${week.join('')}</div></div>
-    <div class="card"><h3>Итог дня</h3><textarea class="ta" data-act="review" data-day="${day}" placeholder="Одна-две строки: что сделал, что понял, что завтра первым">${esc(rv)}</textarea>
-    <div class="small faint" style="margin-top:6px">Письма: ${cnt('letters', day)} · ответили: ${cnt('replies', day)} · задач закрыто: ${doneDay.length}</div></div>
-    ${doneDay.length ? `<details class="card"><summary>Закрыто за день · ${doneDay.length}</summary>${list(doneDay, '', { noq: true })}</details>` : ''}`;
+    ${evening ? '' : review}
+    ${recs.length ? `<details class="card" data-k="recs" ${det('recs', false)}><summary>Каждый день по блокам · ${recs.filter((it) => chk('it:' + it.id, day)).length} из ${recs.length}</summary>${recs.map((it) => { const o = chk('it:' + it.id, day); return `<div class="subi${o ? ' on' : ''}" data-act="chk" data-k="it:${it.id}" data-day="${day}" style="padding:4px 0"><span class="ck${o ? ' on' : ''}"></span>${esc(it.t)}</div>`; }).join('')}</details>` : ''}
+    ${doneDay.length ? `<details class="card" data-k="doneDay" ${det('doneDay', false)}><summary>Закрыто за день · ${doneDay.length}</summary>${list(doneDay, '', { noq: true })}</details>` : ''}
+    <div class="card"><h3>Письма за неделю</h3><div class="week">${week.join('')}</div></div>`;
 }
 
 /* ================= заметки ================= */
@@ -697,22 +849,26 @@ function duePick(due) {
 }
 function openItem(id) {
   const it = S.items[id]; if (!it) return;
-  SHEET = { kind: 'item', id, d: { t: it.t, b: it.b || '', imp: itemImp(it), urg: it.urg ? 1 : 0, due: it.due || '', today: it.today || '', n: it.n || '' } };
+  SHEET = { kind: 'item', id, d: { t: it.t, b: it.b || '', imp: itemImp(it), urg: it.urg ? 1 : 0, due: it.due || '', today: it.today || '', n: it.n || '', wait: it.wait ? 1 : 0, later: it.later ? 1 : 0, sys: it.sys ? 1 : 0, drop: it.st === 'drop' ? 1 : 0 } };
   paintItemSheet();
 }
+function stChip(f, label, on) { return `<button class="chip ${on ? 'on' : ''}" data-act="iflag" data-f="${f}">${label}</button>`; }
 function paintItemSheet() {
-  const s = SHEET, it = S.items[s.id], t = nowP().date;
-  const q = (s.d.imp ? (s.d.urg ? 1 : 2) : (s.d.urg ? 3 : 4));
-  const eff = quad(Object.assign({}, it, s.d), t);
-  const src = it.src === 'notion' ? `Из Notion (${esc(it.grp || 'Жизнь')}). Текст оттуда подтягивается сам, пока ты не поменял его здесь.` : it.src === 'apple' ? `Из Заметок «СРЕДСТВА». Строка пропадёт из заметки = задача уйдёт сама.` : it.tri === 'claude' ? 'Разобрал Claude.' : '';
-  openSheet(`<textarea class="in tin" id="ft" rows="2">${esc(s.d.t)}</textarea>
-    <div class="fl">Квадрант${eff !== q ? ` <span class="faint" style="text-transform:none">· сейчас «${QN[eff]}»: срок близко или на сегодня</span>` : ''}</div>${qpick(q)}
-    <div class="fl">Блок</div>${bpick(s.d.b)}
-    <div class="fl">Срок</div>${duePick(s.d.due)}
-    <div class="sw" style="margin-top:6px"><div>📌 Сделать сегодня</div><button class="tog ${s.d.today === t ? 'on' : ''}" data-act="todaytog"></button></div>
-    <div class="fl">Заметка</div><textarea class="ta" id="fn" rows="3" placeholder="Детали, ссылки, - [ ] шаги">${esc(s.d.n)}</textarea>
-    ${src ? `<div class="srcnote">${src}</div>` : ''}${it.why ? `<div class="srcnote">Закрыто: ${esc(it.why)}</div>` : ''}
-    <div class="sbtns"><button class="btn pri" data-act="isave">Сохранить</button><button class="btn ${it.st === 'done' ? '' : 'ok'}" data-act="idone">${it.st === 'done' ? 'Вернуть в работу' : '✓ Сделано'}</button><div class="sp"></div><button class="btn red" data-act="idel">Удалить</button></div>`);
+  const s = SHEET, it = S.items[s.id], t = nowP().date, d = s.d;
+  const eff = quad(Object.assign({}, it, d, { imp: d.imp, urg: d.urg }), t);
+  const auto = !d.urg && eff % 2 === 1 ? (d.due && dBetween(t, d.due) <= UD() ? ` · срочно само: ${esc(dueLabel(d.due).txt)}` : d.today === t ? ' · срочно: в твоих 3' : '') : '';
+  const src = it.src === 'notion' ? `Из Notion (${esc(it.grp || 'Жизнь')}). Текст оттуда подтягивается сам, пока ты не поменял его здесь.` : it.src === 'apple' ? 'Из Заметок «СРЕДСТВА». Строка пропадёт из заметки = задача уйдёт сама.' : it.tri === 'claude' ? 'Блок выбрал Claude.' : '';
+  openSheet(`<textarea class="in tin" id="ft" rows="2">${esc(d.t)}</textarea>
+    <div class="chips" style="margin-top:10px">${stChip('today', '📌 В мои 3 сегодня', d.today === t)}${stChip('wait', '⏳ Жду ответа', d.wait)}${stChip('later', '💤 Потом', d.later)}${stChip('sys', '🛠 По субботам', d.sys)}${stChip('drop', '🚫 Не делаю', d.drop)}</div>
+    ${d.wait ? '<div class="small faint" style="margin-top:4px">Скрыто, пока ждёшь. Поставь срок ниже: в этот день вернётся с напоминанием.</div>' : ''}
+    <div class="iq"><div class="sw"><div>Важно<div class="small faint">двигает к цели</div></div><button class="tog ${d.imp ? 'on' : ''}" data-act="iflag" data-f="imp"></button></div>
+    <div class="sw"><div>Срочно<div class="small faint">надо сегодня-завтра</div></div><button class="tog ${d.urg ? 'on' : ''}" data-act="iflag" data-f="urg"></button></div>
+    <div class="qres q${eff}"><span class="qdot q${eff}"></span>${QN[eff]}<span class="faint small">${auto}</span></div></div>
+    <div class="fl">Блок</div>${bpick(d.b)}
+    <div class="fl">Срок</div>${duePick(d.due)}
+    <div class="fl">Заметка</div><textarea class="ta" id="fn" rows="3" placeholder="Детали, ссылки, - [ ] шаги">${esc(d.n)}</textarea>
+    ${src ? `<div class="srcnote">${src}</div>` : ''}${it.why ? `<div class="srcnote">${esc(it.why)}</div>` : ''}
+    <div class="sbtns"><button class="btn pri" data-act="isave">Сохранить</button><button class="btn ${it.st === 'done' ? '' : 'ok'}" data-act="idone">${it.st === 'done' ? 'Вернуть в работу' : '✓ Сделано'}</button>${it.st !== 'done' ? `<button class="btn" data-act="focus" data-id="${it.id}">▶ Фокус</button>` : ''}<div class="sp"></div><button class="btn red" data-act="idel">Удалить</button></div>`);
 }
 function readItemForm() {
   const s = SHEET; if (!s) return;
@@ -722,20 +878,22 @@ function readItemForm() {
 }
 function saveItem() {
   readItemForm();
-  const s = SHEET, it = S.items[s.id];
-  const t = s.d.t.trim(); if (!t) { toast('Пустая задача'); return; }
-  const patch = { t, b: s.d.b, imp: s.d.imp, urg: s.d.urg, due: s.d.due, today: s.d.today, n: s.d.n };
-  if (it.tri === 'pending' && s.d.b) patch.tri = 'manual';
+  const s = SHEET, it = S.items[s.id], d = s.d;
+  const t = d.t.trim(); if (!t) { toast('Пустая задача'); return; }
+  const patch = { t, b: d.b, imp: d.imp, urg: d.urg, due: d.due, today: d.today, n: d.n, wait: d.wait, later: d.later, sys: d.sys };
+  if (d.drop && it.st !== 'drop') Object.assign(patch, { st: 'drop', done_at: Date.now() });
+  if (!d.drop && it.st === 'drop') Object.assign(patch, { st: 'todo', done_at: 0 });
+  if (it.tri === 'pending' && d.b) patch.tri = 'manual';
   setItem(s.id, patch);
   closeSheet();
 }
 
 /* ================= лист: быстрое добавление ================= */
 function openQuick(preset = {}) {
-  SHEET = { kind: 'quick', d: Object.assign({ b: '', imp: null, urg: null, due: '' }, preset), touched: {} };
+  SHEET = { kind: 'quick', d: Object.assign({ b: '', imp: null, urg: null, due: '' }, preset), touched: {}, more: false };
   openSheet(`<textarea class="in tin" id="qt" rows="2" placeholder="Что сделать? Например: завтра 15:00 позвонить в банк !"></textarea>
-    <div class="small faint" style="margin-top:4px">«!» важно · «!!» важно и срочно · сегодня/завтра/пт/05.12 · 15:00 · #блок</div>
-    <div id="qprev"></div><div class="sbtns"><button class="btn pri" data-act="qadd">Добавить</button><button class="btn" data-act="qadd" data-more="1">Добавить и ещё</button><div class="sp"></div><button class="btn" data-act="close">Отмена</button></div>`);
+    <div class="sbtns" style="margin-top:8px"><button class="btn pri" data-act="qadd">Добавить</button><button class="btn" data-act="qadd" data-more="1">+ ещё</button><div class="sp"></div><button class="btn" data-act="close">Отмена</button></div>
+    <div id="qprev"></div>`);
   paintQuickPrev(); setTimeout(() => { const el = $('#qt'); if (el) el.focus(); }, 60);
 }
 function quickData() {
@@ -747,9 +905,9 @@ function quickData() {
 function paintQuickPrev() {
   const d = quickData(), t = nowP().date;
   const imp = d.imp !== null && d.imp !== undefined ? d.imp : (blk(d.b) || {}).imp ? 1 : 0;
-  const q = quad({ imp, urg: d.urg, due: d.due, b: d.b }, t);
-  $('#qprev').innerHTML = `<div class="fl">Блок ${d.b ? '' : '<span class="faint" style="text-transform:none">· не понял, куда: попадёт во «Входящие», разберу сам</span>'}</div>${bpick(d.b)}
-    <div class="fl">Квадрант</div>${qpick(q)}<div class="fl">Срок</div>${duePick(d.due)}`;
+  const q = quad({ imp, urg: d.urg, due: d.due, b: d.b }, t), b = blk(d.b), dl = dueLabel(d.due);
+  const line = `<div class="qline" data-act="qmore">→ ${b ? esc(b.emoji + ' ' + bname(b.id)) : '📥 Входящие <span class="faint">(разберу сам)</span>'} · <span class="qdot q${q}"></span>${QN[q]}${dl ? ' · ' + esc(dl.txt) : ''} <span class="lnk">${SHEET.more ? 'скрыть' : 'изменить'}</span></div>`;
+  $('#qprev').innerHTML = line + (SHEET.more ? `<div class="fl">Блок</div>${bpick(d.b)}<div class="fl">Квадрант</div>${qpick(q)}<div class="fl">Срок</div>${duePick(d.due)}` : '<div class="small faint" style="margin-top:6px">«!» важно · «!!» срочно и важно · завтра, пт, 05.12, 15:00 · #блок</div>');
 }
 function addQuick(more) {
   const d = quickData(); if (!d.t) { toast('Напиши, что сделать'); return; }
@@ -757,8 +915,48 @@ function addQuick(more) {
   if (d.imp !== null && d.imp !== undefined) f.imp = d.imp ? 1 : 0;
   if (d.urg) f.urg = 1;
   newItem(f);
-  toast(d.b ? `Добавлено в «${(blk(d.b) || {}).name || ''}»` : 'Во «Входящих»: разберу за минуту');
+  toast(d.b ? `Добавлено в «${bname(d.b)}»` : 'Во «Входящих»: разберу за минуту');
   if (more) { $('#qt').value = ''; SHEET.touched = {}; SHEET.d = { b: '', imp: null, urg: null, due: '' }; paintQuickPrev(); $('#qt').focus(); } else closeSheet();
+}
+
+/* ================= листы: 3 главных, отложить, списки ================= */
+function openPick3(day) {
+  SHEET = { kind: 'pick3', day };
+  paintPick3();
+}
+function paintPick3() {
+  const day = SHEET.day, t = nowP().date, hm = day === t ? nowP().hm : '09:00', rb = new Set();
+  const cand = items().filter((it) => isOpen(it, day) && !(it.b === 'fin' && it.due && dBetween(day, it.due) > 2))
+    .map((it) => ({ it, s: score(it, day, rb, hm) })).sort((a, b) => b.s - a.s).slice(0, 14).map((x) => x.it);
+  const sel = pinned(day);
+  sel.forEach((it) => { if (!cand.includes(it)) cand.unshift(it); });
+  openSheet(`<div class="h1" style="font-size:20px">Мои 3 на ${day === t ? 'сегодня' : 'завтра'}</div><div class="small muted">Не больше трёх. Выбери то, что двигает цели, а не то, что легко. Выбрано: <b>${sel.length}</b> из 3</div>
+    <div style="margin-top:8px">${cand.map((it) => { const on = it.today === day, q = quad(it, day), dl = dueLabel(it.due); return `<div class="pk${on ? ' on' : ''}" data-act="pk" data-id="${it.id}"><span class="ck${on ? ' on' : ''}"></span><div style="flex:1;min-width:0"><div>${esc(it.t)}</div><div class="it-m"><span class="qdot q${q}"></span>${bchip(it.b)}${dl ? `<span class="due ${dl.cls}">${esc(dl.txt)}</span>` : ''}</div></div></div>`; }).join('')}</div>
+    <div class="sbtns"><div class="sp"></div><button class="btn pri" data-act="close">Готово</button></div>`);
+}
+function openLater(id) {
+  SHEET = { kind: 'later', id };
+  const isL = id === 'letters';
+  const opts = isL ? [['2h', 'На 2 часа'], ['eve', 'До вечера (19:00)'], ['day', 'Сегодня больше не предлагать']] : [['2h', 'На 2 часа'], ['eve', 'Вечером (19:00)'], ['tmr', 'Завтра утром'], ['week', 'Через неделю'], ['later', '💤 В «Потом»']];
+  openSheet(`<div class="h1" style="font-size:20px">Отложить</div><div class="small muted" style="margin-bottom:8px">${esc(isL ? 'Письма людям из SpaceTech' : (S.items[id] || {}).t || '')}</div>${opts.map(([k, n]) => `<button class="btn wide" data-act="lt" data-k="${k}">${n}</button>`).join('')}`);
+}
+function laterUntil(k) {
+  const { hm } = nowP(), now = Date.now(), m = m2(hm);
+  if (k === '2h') return now + 2 * 3600e3;
+  if (k === 'eve') return now + Math.max(30, 19 * 60 - m) * 60000;
+  if (k === 'day') return now + Math.max(30, 23 * 60 + 59 - m) * 60000;
+  if (k === 'tmr') return now + (24 * 60 - m + 7 * 60) * 60000;
+  if (k === 'week') return now + (7 * 24 * 60 - m + 7 * 60) * 60000;
+  return now;
+}
+function openList(k) {
+  let title = '', arr = [], extra = '';
+  if (k === 'pay') { title = '💳 Платежи на 3 недели'; arr = payments(21); }
+  if (k === 'events') { title = '📅 Встречи и события на 2 недели'; arr = eventsAhead(14); }
+  if (k === 'wait') { title = '⏳ Жду ответа'; arr = items().filter((it) => isTodo(it) && it.wait); extra = '<div class="small muted">Вернутся в «Сейчас» в дату срока.</div>'; }
+  if (k === 'content') { const c = (S.systems || {}).content || {}; title = '🎬 Ждут проверки'; extra = `<div class="small">${c.waiting || 0} роликов${c.scripts ? `, ${c.scripts} сценариев` : ''}: ${esc((c.list || []).join(', '))}</div><div class="small faint" style="margin-top:6px">Проверяй в приложении контент-завода. Данные ${ago(c.mod)}.</div>`; }
+  SHEET = { kind: 'list', k };
+  openSheet(`<div class="h1" style="font-size:20px">${title}</div>${extra}<div style="margin-top:8px">${arr.length ? arr.map((it) => itemRow(it)).join('') : (k === 'content' ? '' : '<div class="empty">Пусто</div>')}</div>`);
 }
 
 /* ================= лист: расписание и цели ================= */
@@ -824,7 +1022,7 @@ document.addEventListener('click', (e) => {
   const a = e.target.closest('[data-act]'); if (!a) return;
   const act = a.dataset.act, id = a.dataset.id;
   switch (act) {
-    case 'go': if (SHEET) closeSheet(); go(a.dataset.v, a.dataset.a || ''); if (a.dataset.a === 'token') setTimeout(() => { const el = $('#token'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 50); break;
+    case 'go': if (SHEET) closeSheet(); if (a.dataset.v === 'triage') TRI = null; go(a.dataset.v, a.dataset.a || ''); if (a.dataset.a === 'token') setTimeout(() => { const el = $('#token'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 50); break;
     case 'quick': openQuick(VIEW === 'block' ? { b: ARG } : {}); break;
     case 'search': openSearch(); break;
     case 'sync': sync(true); toast(lastErr === 'token' ? 'Токен не принят' : !token() ? 'Только чтение: подключи запись в настройках' : Object.keys(PEND).length ? 'Отправляю…' : 'Синхронизирую…'); break;
@@ -871,6 +1069,37 @@ document.addEventListener('click', (e) => {
     case 'srsave': { readSched(); const rs = SHEET.rows.filter((x) => x.from && x.t).map((x) => Object.assign({}, x, { bs: x.bs || (classify(x.t) ? [classify(x.t)] : []), b: x.b || classify(x.t) })); put(['schedule'], { src: 'app', rows: rs }); closeSheet(); toast('Расписание сохранено'); break; }
     case 'srnotion': put(['schedule'], { src: 'notion', rows: rows() }); closeSheet(); toast('Notion снова главный для расписания'); break;
     case 'gsave': { const lines = $('#gta').value.split('\n').map((x) => x.trim()).filter(Boolean); Object.values(S.goals || {}).forEach((g) => { if (!g.del) put(['goals', g.id], Object.assign({}, g, { del: 1 })); }); lines.forEach((t, i) => { const gid = 'g' + rid(6); put(['goals', gid], { id: gid, t, ord: i + 1 }); }); closeSheet(); break; }
+    case 'later': openLater(id); break;
+    case 'lt': {
+      const k = a.dataset.k, lid = SHEET.id, until = laterUntil(k); closeSheet();
+      if (lid === 'letters') { put(['day', nowP().date, 'chk', 'snz:letters'], { v: until }); toast('Письма отложены'); }
+      else if (k === 'later') { setItem(lid, { later: 1 }); toast('В «Потом»', () => setItem(lid, { later: 0 })); }
+      else { setItem(lid, { snz: until }); toast(`Отложено до ${fmtTs(until)}`, () => setItem(lid, { snz: 0 })); }
+      break;
+    }
+    case 'focus': if (SHEET) closeSheet(); startFocus(id); break;
+    case 'fdur': FOCUS.dur = +a.dataset.m * 60000; FOCUS.start = Date.now(); FOCUS.buzz = 0; LS.set('kompas_focus', JSON.stringify(FOCUS)); paintFocus(); break;
+    case 'fdone': { const fid = FOCUS && FOCUS.id; stopFocus(); if (fid) doneItem(fid); break; }
+    case 'fstop': stopFocus(); break;
+    case 'pick3': openPick3(a.dataset.day || nowP().date); break;
+    case 'pk': {
+      const it = S.items[id], day = SHEET.day;
+      if (it.today === day) setItem(id, { today: '' });
+      else if (pinned(day).length >= 3) { toast('Уже 3. Сними одно, чтобы добавить'); break; }
+      else setItem(id, { today: day });
+      paintPick3(); break;
+    }
+    case 'list': openList(a.dataset.k); break;
+    case 'tri': triAct(a.dataset.r); break;
+    case 'trexit': TRI = null; go('matrix'); break;
+    case 'iflag': {
+      readItemForm(); const f = a.dataset.f, d = SHEET.d, t = nowP().date;
+      if (f === 'today') { if (d.today === t) d.today = ''; else if (pinned(t).filter((x) => x.id !== SHEET.id).length >= 3) { toast('В твоих 3 уже 3 задачи'); break; } else d.today = t; }
+      else d[f] = d[f] ? 0 : 1;
+      if (f === 'drop' && d.drop) { d.later = 0; d.wait = 0; }
+      paintItemSheet(); break;
+    }
+    case 'qmore': SHEET.more = !SHEET.more; paintQuickPrev(); break;
     default: break;
   }
 });
@@ -907,7 +1136,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === '/') { e.preventDefault(); openSearch(); }
   else if (/^[1-5]$/.test(e.key)) go(TABS[+e.key - 1][0]);
 });
-document.addEventListener('toggle', (e) => { if (e.target.classList && e.target.classList.contains('why')) LS.set('kompas_why', e.target.open ? '1' : '0'); }, true);
+document.addEventListener('toggle', (e) => { const k = e.target && e.target.dataset && e.target.dataset.k; if (k) OPEN[k] = e.target.open; }, true);
 /* перетаскивание в матрице (компьютер) */
 document.addEventListener('dragstart', (e) => { const it = e.target.closest && e.target.closest('.it[draggable="true"]'); if (it) e.dataTransfer.setData('text/plain', it.dataset.id); });
 document.addEventListener('dragover', (e) => { const p = e.target.closest && e.target.closest('.qp'); if (p) { e.preventDefault(); p.classList.add('drag'); } });
@@ -943,6 +1172,8 @@ function renderSetup() {
 /* ================= запуск ================= */
 async function boot() {
   if (!KEY) { renderSetup(); return; }
+  const qv = new URLSearchParams(location.search).get('v');
+  if (qv && /^(now|matrix|blocks|day|notes|inbox|triage|opora)$/.test(qv)) { VIEW = qv; ARG = ''; }
   const cached = LS.get('kompas_bin');
   if (cached) { try { BASE = await unseal(b64ToBytes(cached)); rebuild(); render(); } catch (e) { BASE = null; } }
   await sync(true);
@@ -952,6 +1183,9 @@ async function boot() {
   setInterval(() => { if (document.visibilityState === 'visible' && !SHEET) renderSoft(); }, 30000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
   window.addEventListener('online', () => sync());
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.addEventListener('message', (e) => { const v = e.data && e.data.go; if (v && /^[a-z]+$/.test(v)) { if (SHEET) closeSheet(); go(v); } });
+  }
 }
 boot();
