@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = '6bbccf5509';
+const VER = '76d470f3fa';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -938,7 +938,7 @@ function openLater(id) {
   SHEET = { kind: 'later', id };
   const isL = id === 'letters';
   const opts = isL ? [['2h', 'На 2 часа'], ['eve', 'До вечера (19:00)'], ['day', 'Сегодня больше не предлагать']] : [['2h', 'На 2 часа'], ['eve', 'Вечером (19:00)'], ['tmr', 'Завтра утром'], ['week', 'Через неделю'], ['later', '💤 В «Потом»']];
-  openSheet(`<div class="h1" style="font-size:20px">Отложить</div><div class="small muted" style="margin-bottom:8px">${esc(isL ? 'Письма людям из SpaceTech' : (S.items[id] || {}).t || '')}</div>${opts.map(([k, n]) => `<button class="btn wide" data-act="lt" data-k="${k}">${n}</button>`).join('')}`);
+  openSheet(`<div class="h1" style="font-size:20px">Отложить</div><div class="small muted" style="margin-bottom:8px">${esc(isL ? ((S.counters || {}).letters || {}).t || '' : (S.items[id] || {}).t || '')}</div>${opts.map(([k, n]) => `<button class="btn wide" data-act="lt" data-k="${k}">${n}</button>`).join('')}`);
 }
 function laterUntil(k) {
   const { hm } = nowP(), now = Date.now(), m = m2(hm);
