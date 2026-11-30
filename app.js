@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = '9638f7c4b9';
+const VER = '7304dd54db';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -664,7 +664,7 @@ function vSettings() {
     <div class="sw"><div>Начало каждого блока расписания</div><button class="tog ${s.notify_rows !== 0 ? 'on' : ''}" data-act="stog" data-f="notify_rows"></button></div>
     <div class="sw"><div>Сроки: накануне, в день и за час</div><button class="tog ${s.notify_due !== 0 ? 'on' : ''}" data-act="stog" data-f="notify_due"></button></div>
     <div class="sw"><div>Вечером: итог дня</div><input class="in" style="width:132px" type="time" data-act="set" data-f="evening" value="${esc(s.evening || '22:30')}"></div>
-    <div class="sw"><div>Тишина с … до …</div><div class="rowf"><input class="in" style="width:132px" type="time" data-act="set" data-f="quiet_from" value="${esc(s.quiet_from || '23:00')}"><input class="in" style="width:132px" type="time" data-act="set" data-f="quiet_to" value="${esc(s.quiet_to || '07:00')}"></div></div>
+    <div class="sw"><div>Тишина</div><div class="rowf" style="flex-wrap:nowrap;align-items:center;gap:6px"><input class="in" style="width:112px" type="time" data-act="set" data-f="quiet_from" value="${esc(s.quiet_from || '23:00')}"><span class="faint">–</span><input class="in" style="width:112px" type="time" data-act="set" data-f="quiet_to" value="${esc(s.quiet_to || '07:00')}"></div></div>
     ${devs.length ? `<div class="small faint" style="margin-top:8px">Устройства: ${devs.map(([k, v]) => `${esc(v.name || k)}${v.on ? '' : ' (выкл)'}`).join(', ')}</div>` : ''}
     ${pushes.length ? `<div class="sec-t">Последние уведомления</div>${pushes.map((p) => `<div class="small" style="padding:3px 0"><span class="faint">${fmtTs(p.at)}</span> ${esc(p.t)}</div>`).join('')}` : ''}</div>
   <div class="card"><h3>Подключить другое устройство</h3><div class="small muted">Открой эту ссылку на телефоне или ноутбуке. В ней ключ: никому не пересылай.</div>
