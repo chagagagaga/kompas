@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = '655aa418d7';
+const VER = 'd3fda349fd';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -918,7 +918,7 @@ const aiOn = () => LS.get('kompas_ai', '1') !== '0';
 function openQuick(preset = {}) {
   SHEET = { kind: 'quick', d: Object.assign({ b: '', imp: null, urg: null, due: '' }, preset), touched: {}, more: false };
   openSheet(`<div class="vhead"><b>Скажи или напиши задачу</b><span class="small faint">как говоришь, можно несколько сразу</span></div>
-    <div class="vbox"><textarea class="in tin" id="qt" rows="3" placeholder="Например: срочно запустить рекламу в OpenAI, а в пятницу позвонить бухгалтеру"></textarea><button class="mic" data-act="mic" aria-label="Диктовать"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button></div>
+    <div class="vbox"><textarea class="in tin" id="qt" rows="3" placeholder="Например: срочно оплатить интернет, а в пятницу позвонить бухгалтеру"></textarea><button class="mic" data-act="mic" aria-label="Диктовать"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button></div>
     <div class="sw aisw"><div>✨ Разложит Claude<div class="small faint">блок, срочность, срок; несколько дел — разделит</div></div><button class="tog ${aiOn() ? 'on' : ''}" data-act="aitog"></button></div>
     <div class="sbtns" style="margin-top:8px"><button class="btn pri" data-act="qadd">Добавить</button><button class="btn" data-act="qadd" data-more="1">+ ещё</button><div class="sp"></div><button class="btn" data-act="close">Отмена</button></div>
     <div id="qprev"></div>`);

@@ -1,6 +1,6 @@
 /* Компас: офлайн-оболочка (сначала сеть, потом кэш = само обновляется) + уведомления. */
-const V = 'kompas-655aa418d7';
-const SHELL = ['./', 'index.html', 'app.js?v=655aa418d7', 'style.css?v=655aa418d7', 'manifest.webmanifest', 'icons/icon-192.png'];
+const V = 'kompas-d3fda349fd';
+const SHELL = ['./', 'index.html', 'app.js?v=d3fda349fd', 'style.css?v=d3fda349fd', 'manifest.webmanifest', 'icons/icon-192.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(V).then((c) => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));
 });
