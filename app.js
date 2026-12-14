@@ -3,7 +3,7 @@
    Каждая правка = запись с полем u (мс); при записи свежая запись побеждает, чужие правки не теряются.
    Логика квадрантов и «сейчас» повторяет engine/logic.py — меняешь одно, меняй и другое. */
 'use strict';
-const VER = '92a79649a4';
+const VER = 'c2177bfae8';
 const REPO = 'chagagagaga/kompas', BR = 'data', FP = 'data/state.bin';
 /* Подмена адреса API только для локального теста (на localhost): чужая ссылка не уведёт токен на свой сервер. */
 const LOCALDEV = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
@@ -897,7 +897,7 @@ function paintItemSheet() {
   const s = SHEET, it = S.items[s.id], t = nowP().date, d = s.d;
   const eff = quad(Object.assign({}, it, d, { imp: d.imp, urg: d.urg }), t);
   const auto = !d.urg && eff % 2 === 1 ? (d.due && dBetween(t, d.due) <= UD() ? ` · срочно само: ${esc(dueLabel(d.due).txt)}` : d.today === t ? ' · срочно: в твоих 3' : '') : '';
-  const src = it.src === 'notion' ? `Из Notion (${esc(it.grp || 'Жизнь')}). Текст оттуда подтягивается сам, пока ты не поменял его здесь.` : it.src === 'apple' ? 'Из Заметок «СРЕДСТВА». Строка пропадёт из заметки = задача уйдёт сама.' :
+  const src = it.src === 'notion' ? `Из Notion (${esc(it.grp || 'Жизнь')}). Текст оттуда подтягивается сам, пока ты не поменял его здесь.` : it.src === 'apple' ? `Из Заметок: ${esc(it.grp || '«СРЕДСТВА»')}. Строка пропадёт из заметки = задача уйдёт сама.` :
     [it.raw ? `🎙 Ты сказал: «${esc(it.raw.slice(0, 400))}»` : '', it.tri === 'ai' ? '✨ Claude раскладывает…' : it.ai ? `✨ ${esc(it.ai)}` : it.tri === 'claude' ? 'Блок выбрал Claude.' : ''].filter(Boolean).join('<br>');
   openSheet(`<textarea class="in tin" id="ft" rows="2">${esc(d.t)}</textarea>
     <div class="chips" style="margin-top:10px">${stChip('today', '📌 В мои 3 сегодня', d.today === t)}${stChip('wait', '⏳ Жду ответа', d.wait)}${stChip('later', '💤 Потом', d.later)}${stChip('sys', '🛠 По субботам', d.sys)}${stChip('drop', '🚫 Не делаю', d.drop)}</div>
